@@ -1,0 +1,13 @@
+{
+  "name": "copilot-status-line",
+  "version": "0.1.0",
+  "description": "A standalone status line for GitHub Copilot CLI with data-only contributors.",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "copilot-status-line": "./bin/install.mjs" },
+  "exports": { ".": "./src/publish.mjs" },
+  "files": ["bin/", "src/", "README.md"],
+  "scripts": { "test": "node --test" },
+  "dependencies": { "jsonc-parser": "3.3.1" }
+}
