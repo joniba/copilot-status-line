@@ -316,6 +316,33 @@ test('a managed revision upgrade keeps the saved interpreter', async t => {
   assert.equal(JSON.parse(await readFile(path, 'utf8')).statusLine.command, previous);
 });
 
+test('upgrading a legacy command saved through a linked parent keeps its interpreter', async t => {
+  const outer = await makeHome(t);
+  const linkRoot = await makeHome(t);
+  const home = join(outer, 'profile');
+  await mkdir(home);
+  const alias = join(linkRoot, 'linked-parent');
+  await symlink(outer, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const aliasHome = join(alias, 'profile');
+  const path = join(home, 'settings.json');
+  const olderNode = join(home, 'saved interpreter');
+  const oldRenderer = join(installDir(aliasHome), 'bin', 'render.mjs');
+  const previous = statusCommand(olderNode, oldRenderer, aliasHome);
+  const foreign = statusCommand(olderNode, join(installDir(linkRoot), 'bin', 'render.mjs'), linkRoot);
+  const foreignSettings = JSON.stringify({ statusLine: { command: foreign } });
+  await writeFile(path, foreignSettings);
+  await assert.rejects(install({ home, update: true, profileClosed: true }), /Another status-line command/);
+  assert.equal(await readFile(path, 'utf8'), foreignSettings);
+  const before = JSON.stringify({ statusLine: { command: previous, refreshInterval: 60 } });
+  await writeFile(path, before);
+  const directory = await install({ home, update: true, profileClosed: true, executable: process.execPath });
+  const saved = JSON.parse(await readFile(path, 'utf8')).statusLine.command;
+  assert.equal(saved.replace(/ --activation [a-f0-9]{32}$/, ''),
+    statusCommand(olderNode, join(directory, 'bin', 'render.mjs'), home));
+  await rollback({ home, profileClosed: true, previousToken: JSON.stringify(previous) });
+  assert.equal(await readFile(path, 'utf8'), before);
+});
+
 test('an aliased trusted profile shares contributions and the guarded activation state', async t => {
   const home = await makeHome(t);
   const outer = await makeHome(t);

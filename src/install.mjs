@@ -174,7 +174,7 @@ function managedExecutable(command, directory, home) {
   return isAbsolute(executable) ? executable : undefined;
 }
 
-function executableFromRevision(command, home) {
+function executableFromRevisionAt(command, home) {
   if (typeof command !== 'string') return undefined;
   const root = installDir(home);
   const direct = managedExecutable(command, root, home);
@@ -184,6 +184,26 @@ function executableFromRevision(command, home) {
     if (executable) return executable;
   }
   return undefined;
+}
+
+async function executableFromRevision(command, home) {
+  const direct = executableFromRevisionAt(command, home);
+  if (direct || typeof command !== 'string') return direct;
+  const word = process.platform === 'win32' ? String.raw`"[^"\r\n]+"` : String.raw`'(?:[^'\r\n]|'\\'')+'`;
+  const token = new RegExp(` --copilot-home (${word})(?: --activation [a-f0-9]{32})?$`).exec(command)?.[1];
+  if (!token) return undefined;
+  const text = token.slice(1, -1);
+  const savedHome = process.platform === 'win32' ? text : text.replaceAll("'\\''", "'");
+  if (!isAbsolute(savedHome)) return undefined;
+  const executable = executableFromRevisionAt(command, savedHome);
+  if (!executable) return undefined;
+  // Only inspect aliases for commands already matching our generated layout;
+  // do not inspect arbitrary commands or execute the saved interpreter here.
+  try {
+    return pathMatches(await canonicalHome(copilotHome(savedHome)), home) ? executable : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function requireClosedProfile(closed) {
@@ -221,7 +241,7 @@ async function installInto(home, { update, stage, expectedCommand, profileClosed
   const original = saved ? decode(saved.bytes) : '{}';
   const { current } = settingsTree(original);
   const existing = current?.type === 'string' ? current.value : undefined;
-  const savedExecutable = expectedCommand === undefined ? executableFromRevision(existing, home) : undefined;
+  const savedExecutable = expectedCommand === undefined ? await executableFromRevision(existing, home) : undefined;
   const keepCommand = savedExecutable && managedExecutable(existing, directory, home);
   if (!stage && update && savedExecutable) expectedCommand = existing;
   const activation = expectedCommand === undefined ? undefined : randomUUID().replaceAll('-', '');
@@ -294,7 +314,7 @@ async function restoreCommand(home, previousToken) {
   if (!before) throw new Error('Settings are missing; nothing was restored.');
   const original = decode(before.bytes);
   const expectedCommand = settingsTree(original).current?.value;
-  if (!executableFromRevision(expectedCommand, home)) throw new Error('The saved status-line command is no longer managed.');
+  if (!await executableFromRevision(expectedCommand, home)) throw new Error('The saved status-line command is no longer managed.');
   const receipt = receiptPath(home, expectedCommand);
   await checkDirectory(dirname(receipt));
   const saved = await snapshot(receipt);
