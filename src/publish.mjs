@@ -2,10 +2,10 @@ import { copilotHome, validateRecord } from './protocol.mjs';
 import { emptyValue, reserve, transition } from './ownership.mjs';
 import { createRecordStore } from './record-store.mjs';
 
-function publisherData({ home, sessionId, provider, section = 'details' }) {
+function publisherData({ home, sessionId, provider, section = 'details' }, owned = false) {
   const base = { version: 1, sessionId, provider, section };
   validateRecord({ ...base, ...emptyValue }, sessionId, provider);
-  return { base, change: createRecordStore(copilotHome(home), base) };
+  return { base, change: createRecordStore(copilotHome(home), base, owned) };
 }
 
 function queue() {
@@ -27,18 +27,13 @@ function displayValue(base, text, { expiresAt = null, presentation } = {}) {
 export function createPublisher(options) {
   const { base, change } = publisherData(options);
   const enqueue = queue();
-  let last;
-
   function write(value) {
     const record = { ...base, ...value };
     const encoded = JSON.stringify(record);
     return enqueue(async () => {
-      if (encoded === last) return;
       await change(previous => {
-        if (previous?.ownership) throw new Error('This slot belongs to an owner-aware publisher.');
-        return { record };
+        return { record: previous && JSON.stringify(previous) === encoded ? previous : record };
       });
-      last = encoded;
     });
   }
 
@@ -50,7 +45,7 @@ export function createPublisher(options) {
 
 export async function createOwnedPublisher(options) {
   if (process.platform !== 'win32') throw new Error('Owner-aware publishing requires the Windows process-lifetime guard.');
-  const { base, change } = publisherData(options);
+  const { base, change } = publisherData(options, true);
   const { suppressOnFailedWrite = false } = options;
   if (typeof suppressOnFailedWrite !== 'boolean') throw new TypeError('Invalid publication policy.');
   const generation = await change(record => reserve(record, base));

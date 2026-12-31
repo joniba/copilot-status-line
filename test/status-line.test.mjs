@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
-import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -267,6 +267,85 @@ test('a late settings edit aborts cutover; an inactive receipt does not block a 
   await install({ home, expectedCommand: 'node second', profileClosed: true });
   await rollback({ home, profileClosed: true, previousToken: '"node second"' });
   assert.equal(await readFile(path, 'utf8'), intervening);
+});
+
+test('a failed attempt to reactivate an installed revision cannot overwrite an earlier rollback receipt', async t => {
+  const home = await makeHome(t);
+  const path = join(home, 'settings.json');
+  const original = '{"statusLine":{"command":"node original","refreshInterval":60}}';
+  await writeFile(path, original);
+  await install({ home, expectedCommand: 'node original', profileClosed: true });
+  const first = await readFile(path, 'utf8');
+  const commandA = JSON.parse(first).statusLine.command;
+  const commandB = commandA.replace(/ --activation [a-f0-9]{32}$/, ' --activation 11111111111111111111111111111111');
+  assert.notEqual(commandA, commandB);
+  const fromB = first.replace(JSON.stringify(commandA), JSON.stringify(commandB));
+  await writeFile(path, fromB);
+  const during = fromB.replace('"refreshInterval":60', '"refreshInterval":7');
+  const link = fs.link;
+  t.mock.method(fs, 'link', async (from, to) => {
+    await link(from, to);
+    if (dirname(to) === join(installDir(home), 'rollback')) await writeFile(path, during);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(install({ home, expectedCommand: commandB, profileClosed: true }),
+      error => /Concurrent change/.test(error.cause?.message));
+    assert.equal(await readFile(path, 'utf8'), during);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  await writeFile(path, first);
+  await rollback({ home, profileClosed: true, previousToken: '"node original"' });
+  assert.equal(await readFile(path, 'utf8'), original);
+});
+
+test('a managed revision upgrade keeps the saved interpreter', async t => {
+  const home = await makeHome(t);
+  const path = join(home, 'settings.json');
+  const olderNode = join(home, 'older Node executable');
+  const newerNode = join(home, 'installer Node executable');
+  const previous = statusCommand(olderNode, join(installDir(home), 'bin', 'render.mjs'), home);
+  await writeFile(path, JSON.stringify({ statusLine: { command: previous, refreshInterval: 60 } }));
+  const directory = await install({ home, update: true, profileClosed: true, executable: newerNode });
+  const command = JSON.parse(await readFile(path, 'utf8')).statusLine.command;
+  const withoutActivation = command.replace(/ --activation [a-f0-9]{32}$/, '');
+  assert.equal(withoutActivation, statusCommand(olderNode, join(directory, 'bin', 'render.mjs'), home));
+  await rollback({ home, profileClosed: true, previousToken: JSON.stringify(previous) });
+  assert.equal(JSON.parse(await readFile(path, 'utf8')).statusLine.command, previous);
+});
+
+test('an aliased trusted profile shares contributions and the guarded activation state', async t => {
+  const home = await makeHome(t);
+  const outer = await makeHome(t);
+  const alias = join(outer, 'linked-profile');
+  await symlink(home, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const path = join(home, 'settings.json');
+  const original = '{"statusLine":{"command":"node original","refreshInterval":60}}';
+  await writeFile(path, original);
+  await install({ home: alias, profileClosed: true, expectedCommand: 'node original' });
+  const publisher = createPublisher({ home, sessionId, provider: 'example.build' });
+  await publisher.publish('Via canonical profile');
+  assert.equal((await render(status, { home: alias, timeout: 5000 })).line, `${badge} | Via canonical profile`);
+  assert.equal((await doctor({ home: alias })).active, true);
+  await rollback({ home: process.platform === 'win32' ? home.toUpperCase() : alias,
+    profileClosed: true, previousToken: '"node original"' });
+  assert.equal(await readFile(path, 'utf8'), original);
+});
+
+test('POSIX cutover preserves existing settings mode despite umask', { skip: process.platform === 'win32' }, async t => {
+  const home = await makeHome(t);
+  const path = join(home, 'settings.json');
+  await writeFile(path, '{"statusLine":{"command":"node original"}}');
+  await chmod(path, 0o660);
+  const previousUmask = process.umask(0o022);
+  try {
+    await install({ home, profileClosed: true, expectedCommand: 'node original' });
+    assert.equal((await lstat(path)).mode & 0o777, 0o660);
+    await rollback({ home, profileClosed: true, previousToken: '"node original"' });
+    assert.equal((await lstat(path)).mode & 0o777, 0o660);
+  } finally { process.umask(previousUmask); }
 });
 
 test('doctor verifies preferences with the same encoding and limits as the renderer', async t => {

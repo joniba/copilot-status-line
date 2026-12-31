@@ -4,7 +4,10 @@ import { deadlineMs, render } from '../src/render.mjs';
 
 const maxInput = 1_048_576;
 try {
-  const { values } = parseArgs({ options: { 'copilot-home': { type: 'string' } } });
+  const { values } = parseArgs({ options: {
+    'copilot-home': { type: 'string' },
+    activation: { type: 'string' },
+  } });
   const started = performance.now();
   const inputLimit = setTimeout(() => {
     process.stdin.destroy(Object.assign(new Error('Status input deadline reached.'), { code: 'ERR_STATUS_INPUT_DEADLINE' }));

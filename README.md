@@ -44,13 +44,15 @@ the target profile before changing its settings. On Windows the installer
 serializes its own operations, but Copilot does not share that guard.
 On other platforms run only one settings-changing installer at a time; it
 does not leave a lock file that could survive a crash. Use `--profile-closed`
-to confirm the profile is quiescent.
+to confirm the profile is quiescent. The installer resolves the chosen
+profile to its canonical location and refuses linked managed subdirectories.
 
 Keep your existing settings backup. Pipe the previous command as a JSON string
 on standard input to `--install --replace-command --profile-closed` to switch an
 unrelated command. To switch from an already managed command to a newer
-revision, use `--update --profile-closed`. The recovery receipt stores only a
-fingerprint, not the old command. Pipe the previous command from your backup
+revision without changing its Node executable, use `--update --profile-closed`.
+Each cutover has its own recovery receipt, which stores only a fingerprint,
+not the old command. Pipe the previous command from your backup
 to `--rollback --profile-closed`. It checks the fingerprint and the currently
 configured command and changes only that setting. For byte-exact rollback,
 pass the original JSON string token, including its original escaping.
@@ -182,6 +184,10 @@ own existing policy.
 The owner-aware API currently requires Windows, where the per-record lock is
 released when its process exits. On other platforms use the single-writer v1
 format or plain publisher. The renderer is independent of the write lock.
+The owner-aware API stores `owned-<provider>.json` separately from plain
+records, reserves space for the ownership numbers to grow, and does not
+repair damaged ownership records. Do not mix formats for the same provider
+in a session. The renderer suppresses a provider if both files are present.
 
 You can opt in to `suppressOnFailedWrite` for an authoritative value that
 should hide a known-obsolete label if the replacement cannot be saved.

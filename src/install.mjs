@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { applyEdits, modify, parseTree } from 'jsonc-parser';
-import { copilotHome, defaults, installDir, readConfig, requireCanonical } from './protocol.mjs';
+import { canonicalHome, copilotHome, defaults, installDir, pathMatches, readConfig, requireCanonical } from './protocol.mjs';
 import { withWriteLock } from './write-lock.mjs';
 
 const source = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -137,7 +137,13 @@ async function replace(path, before, bytes, { preserveAccess = false } = {}) {
   const stage = `${path}.${randomUUID()}.tmp`;
   await writeFile(stage, '', { flag: 'wx', mode: before.mode });
   try {
-    if (preserveAccess && process.platform === 'win32') await copyWindowsAccess(path, stage);
+    if (preserveAccess) {
+      if (process.platform === 'win32') await copyWindowsAccess(path, stage);
+      else {
+        await chmod(stage, before.mode);
+        if (((await lstat(stage)).mode & 0o777) !== before.mode) throw new Error('Could not preserve settings file mode.');
+      }
+    }
     await writeFile(stage, bytes, { flag: 'r+' });
     const current = await snapshot(path);
     if (Boolean(current) !== Boolean(before) || (current && !current.bytes.equals(before.bytes))) {
@@ -149,25 +155,35 @@ async function replace(path, before, bytes, { preserveAccess = false } = {}) {
   }
 }
 
-function installedCommand(executable, directory, home) {
-  return statusCommand(executable, join(directory, 'bin', 'render.mjs'), home);
+function installedCommand(executable, directory, home, activation) {
+  const command = statusCommand(executable, join(directory, 'bin', 'render.mjs'), home);
+  return activation ? `${command} --activation ${activation}` : command;
 }
 
-function ownsCommand(command, directory, home) {
-  if (typeof command !== 'string') return false;
+function managedExecutable(command, directory, home) {
+  if (typeof command !== 'string') return undefined;
+  const saved = command.replace(/ --activation [a-f0-9]{32}$/, '');
   const suffix = installedCommand('node', directory, home).slice('"node"'.length);
-  if (!command.endsWith(suffix)) return false;
-  const first = command.slice(0, -suffix.length);
-  return process.platform === 'win32' ? /^"[^"\r\n]+"$/.test(first)
+  if (!pathMatches(saved.slice(-suffix.length), suffix)) return undefined;
+  const first = saved.slice(0, -suffix.length);
+  const valid = process.platform === 'win32' ? /^"[^"\r\n]+"$/.test(first)
     : /^'(?:[^'\r\n]|'\\'')+'$/.test(first);
+  if (!valid) return undefined;
+  const literal = first.slice(1, -1);
+  const executable = process.platform === 'win32' ? literal : literal.replaceAll("'\\''", "'");
+  return isAbsolute(executable) ? executable : undefined;
 }
 
-function ownsAnyRevision(command, home) {
-  if (typeof command !== 'string') return false;
+function executableFromRevision(command, home) {
+  if (typeof command !== 'string') return undefined;
   const root = installDir(home);
-  if (ownsCommand(command, root, home)) return true;
-  return [...command.matchAll(/[a-f0-9]{64}/g)]
-    .some(match => ownsCommand(command, join(root, 'runtime', match[0]), home));
+  const direct = managedExecutable(command, root, home);
+  if (direct) return direct;
+  for (const [revision] of command.matchAll(/[a-f0-9]{64}/ig)) {
+    const executable = managedExecutable(command, join(root, 'runtime', revision), home);
+    if (executable) return executable;
+  }
+  return undefined;
 }
 
 function requireClosedProfile(closed) {
@@ -175,10 +191,10 @@ function requireClosedProfile(closed) {
 }
 
 async function underInstallerGuard(home, work) {
-  await checkDirectory(home);
   await mkdir(home, { recursive: true, mode: 0o700 });
+  home = await canonicalHome(home);
   await requireCanonical(home);
-  return withWriteLock(join(home, '.copilot-status-line-install.lock'), work);
+  return withWriteLock(join(home, '.copilot-status-line-install.lock'), () => work(home));
 }
 
 function parseReceipt(bytes) {
@@ -193,7 +209,7 @@ export async function install({
   home, update = false, stage = false, expectedCommand, profileClosed = false, executable = process.execPath,
 } = {}) {
   const target = copilotHome(home);
-  return underInstallerGuard(target, () => installInto(target, { update, stage, expectedCommand, profileClosed, executable }));
+  return underInstallerGuard(target, location => installInto(location, { update, stage, expectedCommand, profileClosed, executable }));
 }
 
 async function installInto(home, { update, stage, expectedCommand, profileClosed, executable }) {
@@ -202,14 +218,14 @@ async function installInto(home, { update, stage, expectedCommand, profileClosed
   const root = installDir(home);
   const settings = join(home, 'settings.json');
   const saved = stage ? null : await snapshot(settings);
-  const command = installedCommand(executable, directory, home);
   const original = saved ? decode(saved.bytes) : '{}';
   const { current } = settingsTree(original);
   const existing = current?.type === 'string' ? current.value : undefined;
-  const keepInterpreter = expectedCommand === undefined && ownsCommand(existing, directory, home);
-  if (!stage && update && expectedCommand === undefined && ownsAnyRevision(existing, home)) expectedCommand = existing;
-  // An ordinary update is not a request to change a saved Node executable.
-  const selectedCommand = keepInterpreter ? existing : command;
+  const savedExecutable = expectedCommand === undefined ? executableFromRevision(existing, home) : undefined;
+  const keepCommand = savedExecutable && managedExecutable(existing, directory, home);
+  if (!stage && update && savedExecutable) expectedCommand = existing;
+  const activation = expectedCommand === undefined ? undefined : randomUUID().replaceAll('-', '');
+  const selectedCommand = keepCommand ? existing : installedCommand(savedExecutable ?? executable, directory, home, activation);
   const patched = stage ? null : patchSettings(original, selectedCommand, { expectedCommand });
   if (!stage && (!saved || patched !== original)) requireClosedProfile(profileClosed);
   const config = join(root, 'config.json');
@@ -234,7 +250,7 @@ async function installInto(home, { update, stage, expectedCommand, profileClosed
     await checkDirectory(dirname(path));
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     const receipt = JSON.stringify({ version: 2, previousDigest: digest(expectedCommand) });
-    await replace(path, await snapshot(path), Buffer.from(`${receipt}\n`));
+    await createFile(path, Buffer.from(`${receipt}\n`));
   }
   if (!stage) await replace(settings, saved, Buffer.from(patched), { preserveAccess: true });
   return directory;
@@ -249,7 +265,7 @@ async function verifyRuntime(home, { directory, contents }) {
 }
 
 export async function doctor({ home } = {}) {
-  home = copilotHome(home);
+  home = await canonicalHome(copilotHome(home));
   const candidate = await runtime(home);
   const { directory } = candidate;
   await checkPath(home, directory);
@@ -257,7 +273,7 @@ export async function doctor({ home } = {}) {
   const settings = await snapshot(join(home, 'settings.json'));
   if (!settings) return { directory, active: false };
   const { current } = settingsTree(decode(settings.bytes));
-  const active = ownsCommand(current?.value, directory, home);
+  const active = Boolean(managedExecutable(current?.value, directory, home));
   return { directory, active };
 }
 
@@ -268,7 +284,7 @@ function receiptPath(home, command) {
 export async function rollback({ home, previousToken, profileClosed = false } = {}) {
   requireClosedProfile(profileClosed);
   const target = copilotHome(home);
-  return underInstallerGuard(target, () => restoreCommand(target, previousToken));
+  return underInstallerGuard(target, location => restoreCommand(location, previousToken));
 }
 
 async function restoreCommand(home, previousToken) {
@@ -278,7 +294,7 @@ async function restoreCommand(home, previousToken) {
   if (!before) throw new Error('Settings are missing; nothing was restored.');
   const original = decode(before.bytes);
   const expectedCommand = settingsTree(original).current?.value;
-  if (!ownsAnyRevision(expectedCommand, home)) throw new Error('The saved status-line command is no longer managed.');
+  if (!executableFromRevision(expectedCommand, home)) throw new Error('The saved status-line command is no longer managed.');
   const receipt = receiptPath(home, expectedCommand);
   await checkDirectory(dirname(receipt));
   const saved = await snapshot(receipt);

@@ -1,7 +1,7 @@
 import { lstat, opendir } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  copilotHome, HOST_SECTION, readBoundedJson, readConfig as readConfiguration, recordsDir,
+  canonicalHome, copilotHome, HOST_SECTION, readBoundedJson, readConfig as readConfiguration, recordsDir,
   requireCanonical, sessionIdIsValid, validateRecord,
 } from './protocol.mjs';
 import { contributionText, paint } from './presentation.mjs';
@@ -10,7 +10,7 @@ const MAX_PROVIDERS = 32;
 const MAX_DIRECTORY_ENTRIES = 128;
 export const deadlineMs = 2000;
 const count = value => Number.isSafeInteger(value) && value >= 0;
-const providerName = /^provider-([a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?)\.json$/;
+const providerName = /^(provider|owned)-([a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?)\.json$/;
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 function contextUsage(context) {
@@ -35,22 +35,30 @@ async function loadProviders(home, sessionId, publish, report) {
   try {
     await requireCanonical(dir);
     if (!(await lstat(dir)).isDirectory()) throw new Error('Expected a contribution directory.');
-    const found = [];
+    const found = new Map();
     let visited = 0;
     for await (const entry of await opendir(dir)) {
       if (++visited > MAX_DIRECTORY_ENTRIES) { report('directory-limit'); break; }
       const match = entry.isFile() && providerName.exec(entry.name);
-      if (match) found.push([entry.name, match[1]]);
+      if (match) {
+        const [, kind, provider] = match;
+        if (found.has(provider)) {
+          found.set(provider, null);
+          report('conflicting-provider-records');
+        } else found.set(provider, { name: entry.name, owned: kind === 'owned' });
+      }
     }
-    found.sort((a, b) => compare(a[1], b[1]));
-    await Promise.all(found.slice(0, MAX_PROVIDERS).map(async ([name, provider]) => {
+    const providers = [...found].filter(([, entry]) => entry !== null).sort((a, b) => compare(a[0], b[0]));
+    await Promise.all(providers.slice(0, MAX_PROVIDERS).map(async ([provider, { name, owned }]) => {
       try {
-        publish(validateRecord(await readBoundedJson(join(dir, name)), sessionId, provider));
+        const record = validateRecord(await readBoundedJson(join(dir, name)), sessionId, provider);
+        if (Boolean(record.ownership) !== owned) throw new Error('Record mode does not match its slot.');
+        publish(record);
       } catch (error) {
         if (error.code !== 'ENOENT') report('invalid-provider-record');
       }
     }));
-    if (found.length > MAX_PROVIDERS) report('provider-limit');
+    if (providers.length > MAX_PROVIDERS) report('provider-limit');
   } catch (error) {
     if (error.code !== 'ENOENT') report('provider-directory-error');
   }
@@ -93,11 +101,12 @@ export async function render(status, {
   });
   const diagnostic = code => { if (!timedOut) report(code); };
   try {
+    const resolved = canonicalHome(selectedHome);
     await Promise.race([
       limit,
       Promise.all([
-        Promise.resolve().then(() => readConfig(selectedHome)).then(value => { config = value; }, () => diagnostic('invalid-config')),
-        Promise.resolve().then(() => readProviders(selectedHome, status?.session_id, record => records.push(record), diagnostic))
+        resolved.then(readConfig).then(value => { config = value; }, () => diagnostic('invalid-config')),
+        resolved.then(location => readProviders(location, status?.session_id, record => records.push(record), diagnostic))
           .catch(() => diagnostic('provider-read-error')),
       ]),
     ]);

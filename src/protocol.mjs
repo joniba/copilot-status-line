@@ -20,8 +20,16 @@ export function copilotHome(path = process.env.COPILOT_HOME || join(homedir(), '
 
 export const installDir = home => join(home, 'statusline', 'copilot-status-line');
 export const recordsDir = (home, sessionId) => join(installDir(home), 'data', 'v1', `session-${sessionId}`);
-export const fileName = provider => `provider-${provider}.json`;
+export const fileName = (provider, owned = false) => `${owned ? 'owned' : 'provider'}-${provider}.json`;
 export const pathMatches = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+export async function canonicalHome(home) {
+  try { return copilotHome(await realpath(home)); }
+  catch (error) {
+    if (error.code === 'ENOENT') return home;
+    throw error;
+  }
+}
 
 export async function requireCanonical(path) {
   if (!pathMatches(path, await realpath(path))) throw new Error('Expected a canonical path, not a link.');
@@ -58,7 +66,8 @@ export function validateConfig(config) {
 
 export async function readBoundedJson(path) {
   const info = await lstat(path);
-  if (!info.isFile() || info.size > MAX_RECORD_BYTES) throw new Error('Expected a bounded regular file.');
+  if (!info.isFile()) throw new Error('Expected a bounded regular file.');
+  if (info.size > MAX_RECORD_BYTES) throw new RangeError('Expected a bounded regular file.');
   const file = await open(path, 'r');
   try {
     const bytes = Buffer.alloc(MAX_RECORD_BYTES + 1);
@@ -68,7 +77,7 @@ export async function readBoundedJson(path) {
       if (bytesRead === 0) break;
       length += bytesRead;
     }
-    if (length > MAX_RECORD_BYTES) throw new Error('Record exceeded its size limit.');
+    if (length > MAX_RECORD_BYTES) throw new RangeError('Record exceeded its size limit.');
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)));
   } finally { await file.close(); }
 }

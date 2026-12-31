@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createOwnedPublisher, createPublisher } from '../src/publish.mjs';
-import { fileName, recordsDir } from '../src/protocol.mjs';
+import { fileName, MAX_RECORD_BYTES, recordsDir } from '../src/protocol.mjs';
 import { render } from '../src/render.mjs';
 
 const sessionId = 'sample-session';
@@ -18,7 +18,7 @@ const homeFor = async t => {
 };
 const label = async home => (await render({ session_id: sessionId }, { home, timeout: 5000 })).line;
 const open = (home, options = {}) => createOwnedPublisher({ home, ...settings, ...options });
-const pathFor = home => join(recordsDir(home, sessionId), fileName(provider));
+const pathFor = (home, owned = true) => join(recordsDir(home, sessionId), fileName(provider, owned));
 const ownedTest = (description, run) => test(description, { skip: process.platform !== 'win32' }, run);
 
 ownedTest('unknown replacement stays passive; confirmed empty fences late renewals and clears', async t => {
@@ -180,7 +180,7 @@ ownedTest('plain records still render and cannot accidentally share a fenced slo
 
 test('a BOM-prefixed v1 contribution can be read, updated, and cleared by a plain publisher', async t => {
   const home = await homeFor(t);
-  const path = pathFor(home);
+  const path = pathFor(home, false);
   await fs.mkdir(recordsDir(home, sessionId), { recursive: true });
   await fs.writeFile(path, `\ufeff${JSON.stringify({ version: 1, ...settings, text: 'Original', expiresAt: null })}`);
   assert.equal(await label(home), 'Original');
@@ -189,6 +189,43 @@ test('a BOM-prefixed v1 contribution can be read, updated, and cleared by a plai
   assert.equal(await label(home), 'Updated');
   await publisher.clear();
   assert.equal(await label(home), '');
+});
+
+test('a damaged v1 record and a removed session directory do not strand a plain publisher', async t => {
+  const home = await homeFor(t);
+  const path = pathFor(home, false);
+  const publisher = createPublisher({ home, ...settings });
+  await publisher.publish('Initial');
+  await fs.writeFile(path, Buffer.from([255]));
+  await publisher.clear();
+  assert.equal(await label(home), '');
+  await fs.rm(recordsDir(home, sessionId), { recursive: true });
+  await publisher.publish('Recreated');
+  assert.equal(await label(home), 'Recreated');
+});
+
+ownedTest('large owned values leave room for an additional digit in a successor reservation', async t => {
+  const home = await homeFor(t);
+  for (let i = 0; i < 8; i++) await open(home);
+  const ninth = await open(home);
+  const sample = t => ({
+    version: 1, ...settings, text: null, expiresAt: null, presentation: t,
+    ownership: { issued: 9, visible: 9 },
+  });
+  const tail = { text: 'a', minTokens: 0 };
+  const options = { cases: [...Array.from({ length: 31 }, (_, i) => ({
+    text: '\u20ac'.repeat(160), minTokens: 0, ...(i < 4 ? { atOrAfter: 0 } : {}),
+  })), tail] };
+  const size = () => Buffer.byteLength(`${JSON.stringify(sample(options))}\n`);
+  const missing = MAX_RECORD_BYTES - size();
+  tail.text += '\u20ac'.repeat(Math.floor(missing / 3)) + 'a'.repeat(missing % 3);
+  assert.equal(size(), MAX_RECORD_BYTES);
+  await assert.rejects(ninth.publish(null, { presentation: options }), /limit reserved/);
+  options.cases.splice(-1);
+  assert.equal(await ninth.publish(null, { presentation: options }), 'published');
+  const successor = await open(home);
+  assert.equal(await successor.publish('New result'), 'published');
+  assert.equal(await label(home), 'New result');
 });
 
 test('ordered presentation evaluates stable input facts without needing a provider update', async t => {
