@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, link, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { applyEdits, modify, parseTree } from 'jsonc-parser';
-import { canonicalHome, copilotHome, defaults, installDir, pathMatches, readConfig, requireCanonical } from './protocol.mjs';
+import { canonicalHome, copilotHome, defaults, installDir, readConfig, requireCanonical } from './protocol.mjs';
 import { withWriteLock } from './write-lock.mjs';
 
 const source = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -164,7 +164,7 @@ function managedExecutable(command, directory, home) {
   if (typeof command !== 'string') return undefined;
   const saved = command.replace(/ --activation [a-f0-9]{32}$/, '');
   const suffix = installedCommand('node', directory, home).slice('"node"'.length);
-  if (!pathMatches(saved.slice(-suffix.length), suffix)) return undefined;
+  if (!saved.endsWith(suffix)) return undefined;
   const first = saved.slice(0, -suffix.length);
   const valid = process.platform === 'win32' ? /^"[^"\r\n]+"$/.test(first)
     : /^'(?:[^'\r\n]|'\\'')+'$/.test(first);
@@ -200,7 +200,12 @@ async function executableFromRevision(command, home) {
   // Only inspect aliases for commands already matching our generated layout;
   // do not inspect arbitrary commands or execute the saved interpreter here.
   try {
-    return pathMatches(await canonicalHome(copilotHome(savedHome)), home) ? executable : undefined;
+    const [existing, target] = await Promise.all([
+      stat(copilotHome(savedHome), { bigint: true }),
+      stat(home, { bigint: true }),
+    ]);
+    return existing.isDirectory() && target.isDirectory() && existing.ino !== 0n
+      && existing.dev === target.dev && existing.ino === target.ino ? executable : undefined;
   } catch {
     return undefined;
   }

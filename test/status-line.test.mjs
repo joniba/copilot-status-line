@@ -343,6 +343,38 @@ test('upgrading a legacy command saved through a linked parent keeps its interpr
   assert.equal(await readFile(path, 'utf8'), before);
 });
 
+test('case variants are managed only if Windows reports the same profile directory', { skip: process.platform !== 'win32' }, async t => {
+  const home = await makeHome(t);
+  const alias = home.toUpperCase();
+  assert.notEqual(alias, home);
+  const command = statusCommand(process.execPath, join(installDir(alias), 'bin', 'render.mjs'), alias);
+  const settings = join(home, 'settings.json');
+  const before = JSON.stringify({ statusLine: { command, refreshInterval: 60 } });
+  await writeFile(settings, before);
+  const stat = fs.stat;
+  let comparedIdentity = false;
+  t.mock.method(fs, 'stat', async (path, options) => {
+    const info = await stat(path, options);
+    if (path === alias && options?.bigint) {
+      comparedIdentity = true;
+      info.ino += 1n;
+    }
+    return info;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(install({ home, update: true, profileClosed: true }), /Another status-line command/);
+    assert.ok(comparedIdentity);
+    assert.equal(await readFile(settings, 'utf8'), before);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  await install({ home, update: true, profileClosed: true });
+  await rollback({ home, profileClosed: true, previousToken: JSON.stringify(command) });
+  assert.equal(await readFile(settings, 'utf8'), before);
+});
+
 test('an aliased trusted profile shares contributions and the guarded activation state', async t => {
   const home = await makeHome(t);
   const outer = await makeHome(t);
