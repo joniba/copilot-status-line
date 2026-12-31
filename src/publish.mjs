@@ -19,9 +19,9 @@ function queue() {
 
 function displayValue(base, text, { expiresAt = null, presentation } = {}) {
   if (text === null && !presentation?.cases) throw new TypeError('Use an explicit empty operation to clear a section.');
-  const value = { text, expiresAt, ...(presentation === undefined ? {} : { presentation }) };
+  const value = structuredClone({ text, expiresAt, ...(presentation === undefined ? {} : { presentation }) });
   validateRecord({ ...base, ...value }, base.sessionId, base.provider);
-  return structuredClone(value);
+  return value;
 }
 
 export function createPublisher(options) {
@@ -49,21 +49,23 @@ export function createPublisher(options) {
 }
 
 export async function createOwnedPublisher(options) {
+  if (process.platform !== 'win32') throw new Error('Owner-aware publishing requires the Windows process-lifetime guard.');
   const { base, change } = publisherData(options);
   const { suppressOnFailedWrite = false } = options;
   if (typeof suppressOnFailedWrite !== 'boolean') throw new TypeError('Invalid publication policy.');
   const generation = await change(record => reserve(record, base));
   const enqueue = queue();
+  let closed = false;
   let retirement;
 
   const commit = (action, value) => change(record => transition(record, base, generation, action, value));
-  const submit = work => enqueue(() => retirement ? 'closed' : work());
+  const submit = work => closed ? Promise.resolve('closed') : enqueue(() => closed ? 'closed' : work());
 
   async function confirmed(value) {
     try {
       return await commit('publish', value);
     } catch (error) {
-      if (suppressOnFailedWrite && !error.fileCommitted && !retirement) {
+      if (suppressOnFailedWrite && !error.fileCommitted && !closed) {
         try {
           await commit('suppress', value);
         } catch (suppression) {
@@ -81,6 +83,13 @@ export async function createOwnedPublisher(options) {
     },
     publishEmpty: () => submit(() => confirmed(emptyValue)),
     withdraw: () => submit(() => commit('withdraw')),
-    retire: () => retirement ??= enqueue(() => commit('withdraw')),
+    retire() {
+      closed = true;
+      retirement ??= enqueue(() => commit('withdraw')).catch(error => {
+        retirement = undefined;
+        throw error;
+      });
+      return retirement;
+    },
   });
 }

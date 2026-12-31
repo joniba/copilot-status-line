@@ -19,18 +19,18 @@ function validCase(rule) {
 
 export function validPresentation(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-    || !Object.keys(value).every(key => ['cases', 'requireTokens', 'style'].includes(key))) return false;
+    || !Object.keys(value).every(key => ['cases', 'requireUsage', 'style'].includes(key))) return false;
   if (Object.hasOwn(value, 'style') && !styles.has(value.style)) return false;
-  if (!Object.hasOwn(value, 'cases')) return !Object.hasOwn(value, 'requireTokens') && styles.has(value.style);
-  return (!Object.hasOwn(value, 'requireTokens') || typeof value.requireTokens === 'boolean')
+  if (!Object.hasOwn(value, 'cases')) return !Object.hasOwn(value, 'requireUsage') && styles.has(value.style);
+  return (!Object.hasOwn(value, 'requireUsage') || typeof value.requireUsage === 'boolean')
     && Array.isArray(value.cases) && value.cases.length >= 1 && value.cases.length <= 32
-    && value.cases.every(validCase);
+    && Array.from(value.cases).every(validCase);
 }
 
 export function contributionText({ text, presentation }, { tokens, now }) {
   const known = number(tokens);
   const match = presentation?.cases?.find(rule =>
-    (!(presentation.requireTokens || rule.minTokens !== undefined || rule.maxTokensExclusive !== undefined) || known)
+    (!(presentation.requireUsage || rule.minTokens !== undefined || rule.maxTokensExclusive !== undefined) || known)
     && (rule.minTokens === undefined || tokens >= rule.minTokens)
     && (rule.maxTokensExclusive === undefined || tokens < rule.maxTokensExclusive)
     && (rule.atOrAfter === undefined || now >= rule.atOrAfter)

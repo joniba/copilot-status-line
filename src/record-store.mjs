@@ -5,6 +5,8 @@ import { keepText, updateTextFile } from 'copilot-extension-utils/files/atomic';
 import { fileName, MAX_RECORD_BYTES, recordsDir, requireCanonical, validateRecord } from './protocol.mjs';
 import { sharingError, withWriteLock } from './write-lock.mjs';
 
+const guard = process.platform === 'win32' ? withWriteLock : (_lock, work) => work();
+
 async function prepare(home, sessionId) {
   const directory = recordsDir(home, sessionId);
   // Walk outward from the trusted profile, not through redirected child directories.
@@ -35,7 +37,7 @@ export function createRecordStore(home, { sessionId, provider }) {
           const next = change(before);
           outcome = next.outcome;
           return next.record === before ? keepText : `${JSON.stringify(validateRecord(next.record, sessionId, provider))}\n`;
-        }, { guard: withWriteLock, maxBytes: MAX_RECORD_BYTES });
+        }, { guard, maxBytes: MAX_RECORD_BYTES });
         return outcome;
       } catch (error) {
         if (error.fileCommitted || !error.temporaryPath || !sharingError(error) || wait === 75) throw error;

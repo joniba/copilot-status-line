@@ -19,8 +19,9 @@ const homeFor = async t => {
 const label = async home => (await render({ session_id: sessionId }, { home, timeout: 5000 })).line;
 const open = (home, options = {}) => createOwnedPublisher({ home, ...settings, ...options });
 const pathFor = home => join(recordsDir(home, sessionId), fileName(provider));
+const ownedTest = (description, run) => test(description, { skip: process.platform !== 'win32' }, run);
 
-test('unknown replacement stays passive; confirmed empty fences late renewals and clears', async t => {
+ownedTest('unknown replacement stays passive; confirmed empty fences late renewals and clears', async t => {
   const home = await homeFor(t);
   const first = await open(home);
   assert.equal(await first.publish('Previous operation', { expiresAt: Date.now() + 30_000 }), 'published');
@@ -38,7 +39,7 @@ test('unknown replacement stays passive; confirmed empty fences late renewals an
   assert.equal(await label(home), 'Starts again');
 });
 
-test('the latest confirmed generation wins both commit orders', async t => {
+ownedTest('the latest confirmed generation wins both commit orders', async t => {
   for (const newestFirst of [false, true]) {
     const home = await homeFor(t);
     const older = await open(home);
@@ -56,7 +57,7 @@ test('the latest confirmed generation wins both commit orders', async t => {
   }
 });
 
-test('competing reservation and publication operations preserve a single authoritative generation', async t => {
+ownedTest('competing reservation and publication operations preserve a single authoritative generation', async t => {
   const home = await homeFor(t);
   const handles = await Promise.all([open(home), open(home), open(home)]);
   const outcomes = await Promise.all(handles.map((handle, i) => handle.publish(`Generation from worker ${i}`)));
@@ -67,7 +68,7 @@ test('competing reservation and publication operations preserve a single authori
   assert.match(await label(home), /^Generation from worker [0-2]$/);
 });
 
-test('retiring skips queued writes and cannot erase a different owner', async t => {
+ownedTest('retiring skips queued writes and cannot erase a different owner', async t => {
   const home = await homeFor(t);
   const first = await open(home);
   await first.publish('Registered');
@@ -86,7 +87,7 @@ test('retiring skips queued writes and cannot erase a different owner', async t 
   assert.equal(await label(home), '');
 });
 
-test('retirement follows an already-submitted write and leaves the slot empty', async t => {
+ownedTest('retirement follows an already-submitted write and leaves the slot empty', async t => {
   const home = await homeFor(t);
   const publisher = await open(home);
   const rename = fs.rename;
@@ -119,7 +120,7 @@ test('retirement follows an already-submitted write and leaves the slot empty', 
   }
 });
 
-test('a failed confirmed replacement can suppress a stale display, then recover on a later event', async t => {
+ownedTest('a failed confirmed replacement can suppress a stale display, then recover on a later event', async t => {
   const home = await homeFor(t);
   const first = await open(home, { suppressOnFailedWrite: true });
   await first.publish('Original name');
@@ -141,7 +142,30 @@ test('a failed confirmed replacement can suppress a stale display, then recover 
   }
 });
 
-test('plain records still render and cannot accidentally share a fenced slot', async t => {
+ownedTest('failed retirement can be retried without reopening the publisher', async t => {
+  const home = await homeFor(t);
+  const publisher = await open(home);
+  await publisher.publish('Visible until retired');
+  const rename = fs.rename;
+  let remaining = 1;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === pathFor(home) && remaining-- > 0) throw Object.assign(new Error('Synthetic disk failure.'), { code: 'ENOSPC' });
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(publisher.retire(), { code: 'ENOSPC' });
+    assert.equal(await publisher.publish('Late callback'), 'closed');
+    assert.equal(await label(home), 'Visible until retired');
+    assert.equal(await publisher.retire(), 'empty');
+    assert.equal(await label(home), '');
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+ownedTest('plain records still render and cannot accidentally share a fenced slot', async t => {
   const home = await homeFor(t);
   const plain = createPublisher({ home, ...settings });
   await plain.publish('Plain contribution');
@@ -158,10 +182,11 @@ test('ordered presentation evaluates stable input facts without needing a provid
   const home = await homeFor(t);
   const publisher = createPublisher({ home, ...settings, section: 'activity' });
   const input = { session_id: sessionId, context_window: { displayed_context_limit: 1000 } };
-  const draw = async (tokens, now) => (await render({
-    ...input, context_window: { ...input.context_window, current_context_tokens: tokens },
+  const draw = async (tokens, now, limit = 1000) => (await render({
+    ...input, context_window: { current_context_tokens: tokens, displayed_context_limit: limit },
   }, { home, now: () => now, timeout: 5000 })).line;
-  await publisher.publish(null, { presentation: { requireTokens: true, cases: [
+  const activity = createPublisher({ home, ...settings, provider: 'example.build', section: 'activity' });
+  await publisher.publish(null, { presentation: { requireUsage: true, cases: [
     { minTokens: 100, maxTokensExclusive: 200, before: 50, text: 'Wait until 09:30' },
     { minTokens: 200, before: 50, text: 'Threshold passed first' },
     { minTokens: 100, atOrAfter: 50, text: 'Ready' },
@@ -173,4 +198,9 @@ test('ordered presentation evaluates stable input facts without needing a provid
   assert.equal(await draw(200, 49), 'tokens: 200 (\u001b[37m20%\u001b[39m) | Threshold passed first');
   assert.equal(await draw(200, 50), 'tokens: 200 (\u001b[37m20%\u001b[39m) | Ready');
   assert.throws(() => publisher.publish(null, { presentation: { cases: [{ minTokens: 2, maxTokensExclusive: 2, text: 'Invalid' }] } }), /Invalid contributor/);
+  const sparse = [{ text: 'Valid' }];
+  sparse.length = 2;
+  assert.throws(() => publisher.publish(null, { presentation: { cases: sparse } }), /Invalid contributor/);
+  await activity.publish('Building');
+  assert.equal(await draw(200, 50, null), 'Building');
 });

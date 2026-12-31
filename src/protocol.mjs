@@ -72,3 +72,14 @@ export async function readBoundedJson(path) {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)));
   } finally { await file.close(); }
 }
+
+export async function readConfig(home, { allowMissing = true } = {}) {
+  const root = installDir(home);
+  try {
+    await requireCanonical(root);
+    return validateConfig(await readBoundedJson(join(root, 'config.json')));
+  } catch (error) {
+    if (allowMissing && error.code === 'ENOENT') return defaults;
+    throw error;
+  }
+}

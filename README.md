@@ -20,7 +20,7 @@ Requires Node.js 22+ and a Copilot CLI build that supports `statusLine.command`.
 Run the package directly from GitHub using this repository's owner and name:
 
 ```text
-npx --yes github:OWNER/REPOSITORY --install
+npx --yes github:OWNER/REPOSITORY --install --profile-closed
 ```
 
 To try it without modifying your usual profile, pass
@@ -34,17 +34,23 @@ not exist. It preserves any saved interval, including an omitted interval
 in configured settings (event-only). A different command is never replaced
 implicitly. Use `--stage` to copy runtime files without changing settings,
 and `--doctor` to check the installed files and whether the command is saved.
-`--stage --update` permits updating managed runtime files without rewiring.
-User layout and contributor records are not replaced during updates.
+`--stage --update` can replace staged files, but won't replace the runtime used
+by the saved command. User layout and contributor records are not replaced
+during updates.
 
 To switch an existing footer, first verify that the intended contributors
-can publish in the new format and save the exact current command. Pass that
-command as one argument to `--install --replace-command`, or to `--update
---replace-command` if updating files. This replaces only the command value,
-and saves it for `--rollback`. If someone changes that command afterward,
-rollback refuses to overwrite their change. Rollback restores the command
-only; restore the matching contributor mode separately. Test both sides in a
-separate profile before switching your normal one.
+can publish in the new format. Close Copilot and any settings editors using
+the target profile before changing its settings or updating its active runtime.
+The installer serializes its own operations; a Copilot process does not share
+that lock. Use `--profile-closed` to confirm that precondition.
+
+Pipe the exact previous command as a JSON string on standard input to
+`--install --replace-command --profile-closed` (or use `--update` in that
+command if also updating the runtime). This keeps the previous command out of
+process arguments. The installer stores it in the local recovery receipt.
+`--rollback --profile-closed` restores only that field and refuses if it has
+changed since activation. Restore the matching contributor mode separately.
+Test both sides in a separate profile before switching your normal one.
 
 Start a new CLI process to load a different saved command, or change the
 interval from an open prompt with `/settings statusLine.refreshInterval 60`.
@@ -144,7 +150,7 @@ for an independent writer; plain writers must not target an owner-aware slot.
   it omits provider labels rather than risking enabling a hidden one. The
   host token badge does not depend on provider or preference reads.
 
-### Overlapping publisher lifetimes
+### Overlapping publisher lifetimes (Windows)
 
 ```js
 import { createOwnedPublisher } from 'copilot-status-line';
@@ -168,6 +174,10 @@ they are not an access-control boundary. No operation creates a recurring
 timer. A provider with an activity lease must renew or expire it under its
 own existing policy.
 
+The owner-aware API currently requires Windows, where the per-record lock is
+released when its process exits. On other platforms use the single-writer v1
+format or plain publisher. The renderer is independent of the write lock.
+
 You can opt in to `suppressOnFailedWrite` for an authoritative value that
 should hide a known-obsolete label if the replacement cannot be saved.
 Suppression is guarded and best effort; failures still reject the publication.
@@ -178,8 +188,9 @@ If neither update can persist, the last readable label can remain.
 Either publisher can pass `presentation` with up to 32 ordered cases. The
 renderer uses the first match. `minTokens` and `atOrAfter` are inclusive;
 `maxTokensExclusive` and `before` are exclusive. Time values are Unix
-milliseconds. Set `requireTokens` to skip all cases if the host did not
-supply a valid token count. The record's `text` is the fallback, including
+milliseconds. Token conditions require valid host usage (a current count and
+a nonzero displayed limit). Use `requireUsage` to apply that requirement even
+to cases without token conditions. The record's `text` is the fallback, including
 for readers that don't support cases; use `null` if there is no truthful
 fallback. The optional style (`neutral`, `attention`, or `warning`) is
 rendered by the renderer, never supplied as terminal escape sequences.
@@ -187,7 +198,7 @@ rendered by the renderer, never supplied as terminal escape sequences.
 ```js
 await status.publish(null, {
   presentation: {
-    requireTokens: true,
+    requireUsage: true,
     style: 'attention',
     cases: [
       { minTokens: 10_000, atOrAfter: eligibleAt, text: 'Ready' },

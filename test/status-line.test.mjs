@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import fs from 'node:fs/promises';
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -132,7 +134,7 @@ test('renderer exits when the host leaves its input open', async t => {
 
 test('fresh install persists a standalone runtime and a 60-second default', async t => {
   const home = await makeHome(t);
-  const root = await install({ home });
+  const root = await install({ home, profileClosed: true });
   const renderer = join(root, 'bin', 'render.mjs');
   const readSettings = async () => parse(await readFile(join(home, 'settings.json'), 'utf8'));
   assert.equal((await readSettings()).statusLine.refreshInterval, 60);
@@ -193,15 +195,83 @@ test('staging does not activate; explicit cutover and rollback preserve the orig
   assert.equal((await doctor({ home })).active, false);
   assert.equal(await readFile(settings, 'utf8'), original);
   await assert.rejects(install({ home, expectedCommand: 'wrong' }), /expected command/);
-  await install({ home, expectedCommand: 'node old' });
-  assert.equal((await doctor({ home })).active, true);
+  await assert.rejects(install({ home, expectedCommand: 'node old' }), /profile-closed/);
+  const firstNode = join(home, 'first-node');
+  await install({ home, expectedCommand: 'node old', profileClosed: true, executable: firstNode });
+  assert.equal((await doctor({ home, executable: process.execPath })).active, true);
   const migrated = await readFile(settings, 'utf8');
   const userEdit = migrated.replace('"theme":"old"', '"theme":"new"');
   await writeFile(settings, userEdit);
-  await rollback({ home });
+  await rollback({ home, profileClosed: true });
   assert.equal(await readFile(settings, 'utf8'), original.replace('"theme":"old"', '"theme":"new"'));
   assert.equal((await doctor({ home })).active, false);
-  await assert.rejects(rollback({ home }), /expected command/);
+  await assert.rejects(rollback({ home, profileClosed: true }), /expected command/);
+  const newer = original.replace('node\\u0020old', 'node\\u0020new');
+  await writeFile(settings, newer);
+  await install({ home, expectedCommand: 'node new', profileClosed: true });
+  await rollback({ home, profileClosed: true });
+  assert.equal(await readFile(settings, 'utf8'), newer);
+});
+
+test('staging refuses to change even one runtime file while that runtime is configured', async t => {
+  const home = await makeHome(t);
+  const directory = await install({ home, executable: join(home, 'earlier-node'), profileClosed: true });
+  const installed = join(directory, 'src', 'render.mjs');
+  await writeFile(installed, '// Older runtime retained.\n');
+  await assert.rejects(install({ home, stage: true, update: true }), /Cannot stage/);
+  assert.equal(await readFile(installed, 'utf8'), '// Older runtime retained.\n');
+});
+
+test('a late settings edit aborts cutover; an inactive receipt does not block a new explicit cutover', async t => {
+  const home = await makeHome(t);
+  const path = join(home, 'settings.json');
+  const before = '{"statusLine":{"command":"node first","refreshInterval":60}}';
+  const intervening = before.replace('node first', 'node second');
+  await writeFile(path, before);
+  const rename = fs.rename;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    await rename(from, to);
+    if (to === join(installDir(home), 'previous-command.json')) await writeFile(path, intervening);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(install({ home, expectedCommand: 'node first', profileClosed: true }),
+      error => /Concurrent change/.test(error.cause?.message));
+    assert.equal(await readFile(path, 'utf8'), intervening);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  await install({ home, expectedCommand: 'node second', profileClosed: true });
+  await rollback({ home, profileClosed: true });
+  assert.equal(await readFile(path, 'utf8'), intervening);
+});
+
+test('doctor verifies preferences with the same encoding and limits as the renderer', async t => {
+  const home = await makeHome(t);
+  const directory = await install({ home, profileClosed: true });
+  const config = join(directory, 'config.json');
+  await writeFile(config, `\ufeff${JSON.stringify(defaults)}`);
+  assert.equal((await doctor({ home })).active, true);
+  await writeFile(config, `${JSON.stringify(defaults)}${' '.repeat(16_384)}`);
+  await assert.rejects(doctor({ home }), /bounded regular file/);
+});
+
+test('the installer accepts exact replacement only through the confirmed, private input path', async t => {
+  const home = await makeHome(t);
+  const saved = join(home, 'settings.json');
+  const previous = 'node original';
+  await writeFile(saved, JSON.stringify({ statusLine: { command: previous, refreshInterval: 60 } }));
+  const executable = fileURLToPath(new URL('../bin/install.mjs', import.meta.url));
+  const run = input => spawnSync(process.execPath, [
+    executable, '--install', '--profile-closed', '--replace-command', '--copilot-home', home,
+  ], { input, encoding: 'utf8', timeout: 15_000 });
+  const wrong = run(JSON.stringify('different'));
+  assert.equal(wrong.status, 1, wrong.stderr);
+  assert.equal(JSON.parse(await readFile(saved, 'utf8')).statusLine.command, previous);
+  const correct = run(JSON.stringify(previous));
+  assert.equal(correct.status, 0, correct.stderr);
+  assert.equal((await doctor({ home })).active, true);
 });
 
 test('linked contribution directories do not write or display records', async t => {

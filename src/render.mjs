@@ -1,8 +1,8 @@
 import { lstat, opendir } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  copilotHome, defaults, HOST_SECTION, installDir, readBoundedJson, recordsDir,
-  requireCanonical, sessionIdIsValid, validateConfig, validateRecord,
+  copilotHome, HOST_SECTION, readBoundedJson, readConfig as readConfiguration, recordsDir,
+  requireCanonical, sessionIdIsValid, validateRecord,
 } from './protocol.mjs';
 import { contributionText, paint } from './presentation.mjs';
 
@@ -13,10 +13,15 @@ const count = value => Number.isSafeInteger(value) && value >= 0;
 const providerName = /^provider-([a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?)\.json$/;
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
-function contextLabel(context) {
+function contextUsage(context) {
   const tokens = context?.current_context_tokens;
   const limit = context?.displayed_context_limit;
-  if (!count(tokens) || !count(limit) || limit === 0) return '';
+  return count(tokens) && count(limit) && limit > 0 ? { tokens, limit } : null;
+}
+
+function contextLabel(usage) {
+  if (!usage) return '';
+  const { tokens, limit } = usage;
   const percent = Math.round(tokens / limit * 100);
   const amount = tokens < 1000 ? tokens : `${Math.round(tokens / 1000)}K`;
   const warning = percent >= 70 ? ' \u2014 compaction imminent' : percent >= 60 ? ' \u2014 nearing compaction' : '';
@@ -51,17 +56,6 @@ async function loadProviders(home, sessionId, publish, report) {
   }
 }
 
-async function loadConfiguration(home) {
-  try {
-    const root = installDir(home);
-    await requireCanonical(root);
-    return validateConfig(await readBoundedJson(join(root, 'config.json')));
-  } catch (error) {
-    if (error.code === 'ENOENT') return defaults;
-    throw error;
-  }
-}
-
 function format(host, records, config, facts) {
   const sections = new Map(config.sections.map(section => [section, []]));
   if (host) sections.get(HOST_SECTION).push(host);
@@ -80,12 +74,12 @@ function format(host, records, config, facts) {
 }
 
 export async function render(status, {
-  home, readProviders = loadProviders, readConfig = loadConfiguration, timeout = deadlineMs,
+  home, readProviders = loadProviders, readConfig = readConfiguration, timeout = deadlineMs,
   now = () => Date.now(), report = () => {},
 } = {}) {
   const selectedHome = copilotHome(home);
-  const host = contextLabel(status?.context_window);
-  const facts = () => ({ tokens: status?.context_window?.current_context_tokens, now: now() });
+  const usage = contextUsage(status?.context_window);
+  const host = contextLabel(usage);
   if (timeout <= 0) {
     report('read-deadline');
     return { line: host, timedOut: true };
@@ -109,5 +103,5 @@ export async function render(status, {
     ]);
   } finally { clearTimeout(timer); }
   if (timedOut) report('read-deadline');
-  return { line: config ? format(host, records, config, facts()) : host, timedOut };
+  return { line: config ? format(host, records, config, { tokens: usage?.tokens, now: now() }) : host, timedOut };
 }

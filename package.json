@@ -10,7 +10,7 @@
   "files": ["bin/", "src/", "README.md"],
   "scripts": { "test": "node --test" },
   "dependencies": {
-    "copilot-extension-utils": "git+https://github.com/joniba/copilot-extension-utils.git#main",
+    "copilot-extension-utils": "git+https://github.com/joniba/copilot-extension-utils.git#bd358d9f231a191a780c97902f51b8543a7f2ab1",
     "jsonc-parser": "3.3.1"
   }
 }
