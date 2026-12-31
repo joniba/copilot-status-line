@@ -1,15 +1,24 @@
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { link, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { applyEdits, modify, parseTree } from 'jsonc-parser';
 import { copilotHome, defaults, installDir, readConfig, requireCanonical } from './protocol.mjs';
 import { withWriteLock } from './write-lock.mjs';
 
 const source = dirname(dirname(fileURLToPath(import.meta.url)));
 const files = ['src/presentation.mjs', 'src/protocol.mjs', 'src/render.mjs', 'bin/render.mjs'];
-const receiptName = 'previous-command.json';
 const decode = bytes => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+const digest = value => createHash('sha256').update(value).digest('hex');
+const revisionPattern = /^[a-f0-9]{64}$/;
+
+async function runtime(home) {
+  const contents = await Promise.all(files.map(async name => ({ name, bytes: await readFile(join(source, name)) })));
+  const revision = digest(JSON.stringify(contents.map(({ name, bytes }) => [name, digest(bytes)])));
+  return { directory: join(installDir(home), 'runtime', revision), contents };
+}
 
 function property(node, key) {
   const matches = node.children.filter(child => child.children[0].value === key);
@@ -82,19 +91,54 @@ async function checkDirectory(path) {
   }
 }
 
-async function checkedDirectory(home) {
-  const directory = installDir(home);
-  for (const path of [home, dirname(directory), directory, join(directory, 'bin'), join(directory, 'src')]) {
+async function checkPath(home, directory) {
+  const root = installDir(home);
+  for (const path of [home, dirname(root), root, dirname(directory), directory, join(directory, 'bin'), join(directory, 'src')]) {
     await checkDirectory(path);
   }
-  return directory;
 }
 
-async function replace(path, before, bytes) {
-  if (before?.bytes.equals(bytes)) return;
+async function createFile(path, bytes) {
   const stage = `${path}.${randomUUID()}.tmp`;
-  await writeFile(stage, bytes, { flag: 'wx', mode: before?.mode ?? 0o600 });
+  await writeFile(stage, bytes, { flag: 'wx', mode: 0o600 });
   try {
+    await link(stage, path);
+  } catch (error) {
+    if (error.code !== 'EEXIST' || !(await snapshot(path))?.bytes.equals(bytes)) throw error;
+  } finally { await unlink(stage); }
+}
+
+const runFile = promisify(execFile);
+
+async function copyWindowsAccess(from, to) {
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot || !isAbsolute(systemRoot)) throw new Error('Windows system path is unavailable; settings were not changed.');
+  const shell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    '$acl = Get-Acl -LiteralPath $env:STATUS_LINE_ACL_FROM',
+    'if ((Get-Acl -LiteralPath $env:STATUS_LINE_ACL_TO).Sddl -cne $acl.Sddl) { Set-Acl -LiteralPath $env:STATUS_LINE_ACL_TO -AclObject $acl }',
+    'if ((Get-Acl -LiteralPath $env:STATUS_LINE_ACL_TO).Sddl -cne $acl.Sddl) { exit 1 }',
+  ].join('; ');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath'));
+  try {
+    await runFile(shell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      windowsHide: true, timeout: 10000,
+      env: { ...env, STATUS_LINE_ACL_FROM: from, STATUS_LINE_ACL_TO: to },
+    });
+  } catch {
+    throw new Error('Could not preserve Windows settings permissions; settings were not changed.');
+  }
+}
+
+async function replace(path, before, bytes, { preserveAccess = false } = {}) {
+  if (before?.bytes.equals(bytes)) return;
+  if (!before) return createFile(path, bytes);
+  const stage = `${path}.${randomUUID()}.tmp`;
+  await writeFile(stage, '', { flag: 'wx', mode: before.mode });
+  try {
+    if (preserveAccess && process.platform === 'win32') await copyWindowsAccess(path, stage);
+    await writeFile(stage, bytes, { flag: 'r+' });
     const current = await snapshot(path);
     if (Boolean(current) !== Boolean(before) || (current && !current.bytes.equals(before.bytes))) {
       throw new Error('Concurrent change detected; leaving the existing file intact.');
@@ -109,12 +153,6 @@ function installedCommand(executable, directory, home) {
   return statusCommand(executable, join(directory, 'bin', 'render.mjs'), home);
 }
 
-function pointsAtRuntime(command, directory) {
-  if (typeof command !== 'string') return false;
-  const normalize = value => process.platform === 'win32' ? value.replaceAll('/', '\\').toLowerCase() : value;
-  return normalize(command).includes(normalize(join(directory, 'bin', 'render.mjs')));
-}
-
 function ownsCommand(command, directory, home) {
   if (typeof command !== 'string') return false;
   const suffix = installedCommand('node', directory, home).slice('"node"'.length);
@@ -122,6 +160,14 @@ function ownsCommand(command, directory, home) {
   const first = command.slice(0, -suffix.length);
   return process.platform === 'win32' ? /^"[^"\r\n]+"$/.test(first)
     : /^'(?:[^'\r\n]|'\\'')+'$/.test(first);
+}
+
+function ownsAnyRevision(command, home) {
+  if (typeof command !== 'string') return false;
+  const root = installDir(home);
+  if (ownsCommand(command, root, home)) return true;
+  return [...command.matchAll(/[a-f0-9]{64}/g)]
+    .some(match => ownsCommand(command, join(root, 'runtime', match[0]), home));
 }
 
 function requireClosedProfile(closed) {
@@ -135,11 +181,9 @@ async function underInstallerGuard(home, work) {
   return withWriteLock(join(home, '.copilot-status-line-install.lock'), work);
 }
 
-function parseReceipt(bytes, directory, home) {
+function parseReceipt(bytes) {
   const receipt = JSON.parse(decode(bytes));
-  if (receipt?.version !== 1 || !ownsCommand(receipt.installed, directory, home)
-    || typeof receipt.previous !== 'string' || !receipt.previous.trim() || receipt.previous === receipt.installed
-    || typeof receipt.previousToken !== 'string' || JSON.parse(receipt.previousToken) !== receipt.previous) {
+  if (receipt?.version !== 2 || typeof receipt.previousDigest !== 'string' || !revisionPattern.test(receipt.previousDigest)) {
     throw new Error('Invalid command replacement receipt.');
   }
   return receipt;
@@ -153,65 +197,63 @@ export async function install({
 }
 
 async function installInto(home, { update, stage, expectedCommand, profileClosed, executable }) {
-  const directory = await checkedDirectory(home);
+  const { directory, contents } = await runtime(home);
+  await checkPath(home, directory);
+  const root = installDir(home);
   const settings = join(home, 'settings.json');
-  const saved = await snapshot(settings);
+  const saved = stage ? null : await snapshot(settings);
   const command = installedCommand(executable, directory, home);
   const original = saved ? decode(saved.bytes) : '{}';
-  const { current, raw } = settingsTree(original);
-  const active = pointsAtRuntime(current?.value, directory);
+  const { current } = settingsTree(original);
+  const existing = current?.type === 'string' ? current.value : undefined;
+  const keepInterpreter = expectedCommand === undefined && ownsCommand(existing, directory, home);
+  if (!stage && update && expectedCommand === undefined && ownsAnyRevision(existing, home)) expectedCommand = existing;
   // An ordinary update is not a request to change a saved Node executable.
-  const selectedCommand = expectedCommand === undefined && ownsCommand(current?.value, directory, home) ? current.value : command;
+  const selectedCommand = keepInterpreter ? existing : command;
   const patched = stage ? null : patchSettings(original, selectedCommand, { expectedCommand });
-  const entries = await Promise.all(files.map(async name => {
+  if (!stage && (!saved || patched !== original)) requireClosedProfile(profileClosed);
+  const config = join(root, 'config.json');
+  const existingConfig = await snapshot(config);
+  if (existingConfig) await readConfig(home, { allowMissing: false });
+  const entries = await Promise.all(contents.map(async ({ name, bytes }) => {
     const path = join(directory, name);
-    const [before, bytes] = await Promise.all([snapshot(path), readFile(join(source, name))]);
-    if (before && !before.bytes.equals(bytes) && !update) {
-      throw new Error('Installed runtime differs. Use --update to replace managed runtime files.');
-    }
+    const before = await snapshot(path);
+    if (before && !before.bytes.equals(bytes)) throw new Error('Installed runtime revision is damaged; it was not overwritten.');
     return { path, before, bytes };
   }));
-  const runtimeChanges = entries.some(({ before, bytes }) => !before?.bytes.equals(bytes));
-  if (stage && active && runtimeChanges) throw new Error('Cannot stage over the runtime used by the saved status-line command.');
-  if (!stage && (!saved || patched !== original || (active && runtimeChanges))) requireClosedProfile(profileClosed);
-  const config = join(directory, 'config.json');
-  if (!(await snapshot(config))) {
+  if (!existingConfig) {
     entries.push({ path: config, before: null, bytes: Buffer.from(`${JSON.stringify(defaults, null, 2)}\n`) });
-  }
-  if (!stage && expectedCommand !== undefined && expectedCommand !== selectedCommand) {
-    const path = join(directory, receiptName);
-    const receipt = {
-      version: 1, previous: expectedCommand, installed: selectedCommand,
-      previousToken: raw.slice(current.offset, current.offset + current.length),
-    };
-    const bytes = Buffer.from(`${JSON.stringify(receipt)}\n`);
-    const before = await snapshot(path);
-    if (before && parseReceipt(before.bytes, directory, home).installed === current.value) {
-      throw new Error('Roll back the active replacement before replacing the command again.');
-    }
-    entries.push({ path, before, bytes });
   }
   for (const { path, before, bytes } of entries) {
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     await replace(path, before, bytes);
   }
-  await verifyRuntime(home, directory);
-  if (!stage) await replace(settings, saved, Buffer.from(patched));
+  await verifyRuntime(home, { directory, contents });
+  if (!stage && expectedCommand !== undefined && expectedCommand !== selectedCommand) {
+    const path = receiptPath(home, selectedCommand);
+    await checkDirectory(dirname(path));
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const receipt = JSON.stringify({ version: 2, previousDigest: digest(expectedCommand) });
+    await replace(path, await snapshot(path), Buffer.from(`${receipt}\n`));
+  }
+  if (!stage) await replace(settings, saved, Buffer.from(patched), { preserveAccess: true });
   return directory;
 }
 
-async function verifyRuntime(home, directory) {
-  for (const name of files) {
-    const [actual, expected] = await Promise.all([snapshot(join(directory, name)), readFile(join(source, name))]);
-    if (!actual?.bytes.equals(expected)) throw new Error(`Installed runtime does not match the package: ${name}.`);
+async function verifyRuntime(home, { directory, contents }) {
+  for (const { name, bytes } of contents) {
+    const actual = await snapshot(join(directory, name));
+    if (!actual?.bytes.equals(bytes)) throw new Error(`Installed runtime does not match the package: ${name}.`);
   }
   await readConfig(home, { allowMissing: false });
 }
 
 export async function doctor({ home } = {}) {
   home = copilotHome(home);
-  const directory = await checkedDirectory(home);
-  await verifyRuntime(home, directory);
+  const candidate = await runtime(home);
+  const { directory } = candidate;
+  await checkPath(home, directory);
+  await verifyRuntime(home, candidate);
   const settings = await snapshot(join(home, 'settings.json'));
   if (!settings) return { directory, active: false };
   const { current } = settingsTree(decode(settings.bytes));
@@ -219,23 +261,37 @@ export async function doctor({ home } = {}) {
   return { directory, active };
 }
 
-export async function rollback({ home, profileClosed = false } = {}) {
-  requireClosedProfile(profileClosed);
-  const target = copilotHome(home);
-  return underInstallerGuard(target, () => restoreCommand(target));
+function receiptPath(home, command) {
+  return join(installDir(home), 'rollback', `${digest(command)}.json`);
 }
 
-async function restoreCommand(home) {
-  const directory = await checkedDirectory(home);
-  const saved = await snapshot(join(directory, receiptName));
-  if (!saved) throw new Error('No command replacement receipt exists.');
-  const receipt = parseReceipt(saved.bytes, directory, home);
+export async function rollback({ home, previousToken, profileClosed = false } = {}) {
+  requireClosedProfile(profileClosed);
+  const target = copilotHome(home);
+  return underInstallerGuard(target, () => restoreCommand(target, previousToken));
+}
+
+async function restoreCommand(home, previousToken) {
+  const previous = commandFromToken(previousToken);
   const path = join(home, 'settings.json');
   const before = await snapshot(path);
   if (!before) throw new Error('Settings are missing; nothing was restored.');
-  const patched = patchSettings(decode(before.bytes), receipt.previous, {
-    expectedCommand: receipt.installed, commandToken: receipt.previousToken,
-  });
-  await replace(path, before, Buffer.from(patched));
-  return directory;
+  const original = decode(before.bytes);
+  const expectedCommand = settingsTree(original).current?.value;
+  if (!ownsAnyRevision(expectedCommand, home)) throw new Error('The saved status-line command is no longer managed.');
+  const receipt = receiptPath(home, expectedCommand);
+  await checkDirectory(dirname(receipt));
+  const saved = await snapshot(receipt);
+  if (!saved || parseReceipt(saved.bytes).previousDigest !== digest(previous)) {
+    throw new Error('The supplied previous command does not match this activation.');
+  }
+  const patched = patchSettings(original, previous, { expectedCommand, commandToken: previousToken.trim() });
+  await replace(path, before, Buffer.from(patched), { preserveAccess: true });
+}
+
+export function commandFromToken(token) {
+  let command;
+  try { command = JSON.parse(token); } catch { /* report only the input contract */ }
+  if (typeof command !== 'string' || !command.trim()) throw new Error('The previous command must be a nonempty JSON string.');
+  return command;
 }

@@ -147,7 +147,7 @@ test('fresh install persists a standalone runtime and a 60-second default', asyn
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, `${badge} | Sample contribution\n`);
-  const config = join(root, 'config.json');
+  const config = join(installDir(home), 'config.json');
   await writeFile(config, JSON.stringify({ sections: ['context'], providers: {} }));
   const settings = join(home, 'settings.json');
   const saved = (await readFile(settings, 'utf8')).replace('"refreshInterval": 60', '"refreshInterval": 7');
@@ -202,24 +202,46 @@ test('staging does not activate; explicit cutover and rollback preserve the orig
   const migrated = await readFile(settings, 'utf8');
   const userEdit = migrated.replace('"theme":"old"', '"theme":"new"');
   await writeFile(settings, userEdit);
-  await rollback({ home, profileClosed: true });
+  const receipts = join(installDir(home), 'rollback');
+  const files = await readdir(receipts);
+  assert.equal(files.length, 1);
+  const receipt = JSON.parse(await readFile(join(receipts, files[0]), 'utf8'));
+  assert.deepEqual(Object.keys(receipt).sort(), ['previousDigest', 'version']);
+  await assert.rejects(rollback({ home, profileClosed: true, previousToken: '"wrong"' }), /does not match/);
+  await rollback({ home, profileClosed: true, previousToken: '"node\\u0020old"' });
   assert.equal(await readFile(settings, 'utf8'), original.replace('"theme":"old"', '"theme":"new"'));
   assert.equal((await doctor({ home })).active, false);
-  await assert.rejects(rollback({ home, profileClosed: true }), /expected command/);
+  await assert.rejects(rollback({ home, profileClosed: true, previousToken: '"node old"' }), /no longer managed/);
   const newer = original.replace('node\\u0020old', 'node\\u0020new');
   await writeFile(settings, newer);
   await install({ home, expectedCommand: 'node new', profileClosed: true });
-  await rollback({ home, profileClosed: true });
+  await rollback({ home, profileClosed: true, previousToken: '"node\\u0020new"' });
   assert.equal(await readFile(settings, 'utf8'), newer);
 });
 
-test('staging refuses to change even one runtime file while that runtime is configured', async t => {
+test('staging leaves legacy runtime untouched regardless of the saved command spelling', async t => {
   const home = await makeHome(t);
-  const directory = await install({ home, executable: join(home, 'earlier-node'), profileClosed: true });
-  const installed = join(directory, 'src', 'render.mjs');
+  const legacy = join(installDir(home), 'bin');
+  await mkdir(legacy, { recursive: true });
+  const installed = join(legacy, 'render.mjs');
   await writeFile(installed, '// Older runtime retained.\n');
-  await assert.rejects(install({ home, stage: true, update: true }), /Cannot stage/);
+  const alternate = `${legacy}${process.platform === 'win32' ? '\\.\\' : '/./'}render.mjs`;
+  const settings = join(home, 'settings.json');
+  const original = JSON.stringify({ statusLine: { command: statusCommand(process.execPath, alternate, home), refreshInterval: 60 } });
+  await writeFile(settings, original);
+  const directory = await install({ home, stage: true, update: true });
+  assert.notEqual(directory, installDir(home));
+  assert.equal(await readFile(settings, 'utf8'), original);
   assert.equal(await readFile(installed, 'utf8'), '// Older runtime retained.\n');
+});
+
+test('staging does not replace a damaged immutable revision', async t => {
+  const home = await makeHome(t);
+  const directory = await install({ home, stage: true });
+  const installed = join(directory, 'src', 'render.mjs');
+  await writeFile(installed, '// Unexpected bytes.\n');
+  await assert.rejects(install({ home, stage: true, update: true }), /damaged/);
+  assert.equal(await readFile(installed, 'utf8'), '// Unexpected bytes.\n');
 });
 
 test('a late settings edit aborts cutover; an inactive receipt does not block a new explicit cutover', async t => {
@@ -228,10 +250,10 @@ test('a late settings edit aborts cutover; an inactive receipt does not block a 
   const before = '{"statusLine":{"command":"node first","refreshInterval":60}}';
   const intervening = before.replace('node first', 'node second');
   await writeFile(path, before);
-  const rename = fs.rename;
-  t.mock.method(fs, 'rename', async (from, to) => {
-    await rename(from, to);
-    if (to === join(installDir(home), 'previous-command.json')) await writeFile(path, intervening);
+  const link = fs.link;
+  t.mock.method(fs, 'link', async (from, to) => {
+    await link(from, to);
+    if (dirname(to) === join(installDir(home), 'rollback')) await writeFile(path, intervening);
   });
   syncBuiltinESMExports();
   try {
@@ -243,18 +265,28 @@ test('a late settings edit aborts cutover; an inactive receipt does not block a 
     syncBuiltinESMExports();
   }
   await install({ home, expectedCommand: 'node second', profileClosed: true });
-  await rollback({ home, profileClosed: true });
+  await rollback({ home, profileClosed: true, previousToken: '"node second"' });
   assert.equal(await readFile(path, 'utf8'), intervening);
 });
 
 test('doctor verifies preferences with the same encoding and limits as the renderer', async t => {
   const home = await makeHome(t);
-  const directory = await install({ home, profileClosed: true });
-  const config = join(directory, 'config.json');
+  await install({ home, profileClosed: true });
+  const config = join(installDir(home), 'config.json');
   await writeFile(config, `\ufeff${JSON.stringify(defaults)}`);
   assert.equal((await doctor({ home })).active, true);
   await writeFile(config, `${JSON.stringify(defaults)}${' '.repeat(16_384)}`);
   await assert.rejects(doctor({ home }), /bounded regular file/);
+});
+
+test('invalid saved preferences fail before a candidate runtime is staged', async t => {
+  const home = await makeHome(t);
+  const root = installDir(home);
+  await mkdir(root, { recursive: true });
+  const config = join(root, 'config.json');
+  await writeFile(config, '{}');
+  await assert.rejects(install({ home, stage: true }), /configuration/);
+  assert.deepEqual(await readdir(root), ['config.json']);
 });
 
 test('the installer accepts exact replacement only through the confirmed, private input path', async t => {

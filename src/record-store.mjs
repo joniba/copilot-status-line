@@ -33,7 +33,7 @@ export function createRecordStore(home, { sessionId, provider }) {
       let outcome;
       try {
         await updateTextFile(path, text => {
-          const before = text === null ? null : validateRecord(JSON.parse(text), sessionId, provider);
+          const before = text === null ? null : validateRecord(JSON.parse(text.replace(/^\ufeff/, '')), sessionId, provider);
           const next = change(before);
           outcome = next.outcome;
           return next.record === before ? keepText : `${JSON.stringify(validateRecord(next.record, sessionId, provider))}\n`;

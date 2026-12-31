@@ -178,6 +178,19 @@ ownedTest('plain records still render and cannot accidentally share a fenced slo
   assert.equal(await label(home), 'Plain contribution | Owned contribution');
 });
 
+test('a BOM-prefixed v1 contribution can be read, updated, and cleared by a plain publisher', async t => {
+  const home = await homeFor(t);
+  const path = pathFor(home);
+  await fs.mkdir(recordsDir(home, sessionId), { recursive: true });
+  await fs.writeFile(path, `\ufeff${JSON.stringify({ version: 1, ...settings, text: 'Original', expiresAt: null })}`);
+  assert.equal(await label(home), 'Original');
+  const publisher = createPublisher({ home, ...settings });
+  await publisher.publish('Updated');
+  assert.equal(await label(home), 'Updated');
+  await publisher.clear();
+  assert.equal(await label(home), '');
+});
+
 test('ordered presentation evaluates stable input facts without needing a provider update', async t => {
   const home = await homeFor(t);
   const publisher = createPublisher({ home, ...settings, section: 'activity' });

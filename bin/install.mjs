@@ -1,24 +1,20 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { doctor, install, rollback } from '../src/install.mjs';
+import { commandFromToken, doctor, install, rollback } from '../src/install.mjs';
 
-async function expectedCommandFromInput() {
+async function readPreviousToken() {
   if (process.stdin.isTTY) throw new Error('Pipe the existing command as a JSON string on standard input.');
+  const timer = setTimeout(() => process.stdin.destroy(new Error('Timed out waiting for the previous command.')), 5000);
   const chunks = [];
   let bytes = 0;
-  for await (const chunk of process.stdin) {
-    bytes += chunk.length;
-    if (bytes > 65536) throw new Error('The previous command exceeded the input limit.');
-    chunks.push(chunk);
-  }
-  let value;
   try {
-    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
-  } catch {
-    throw new Error('The previous command must be a JSON string on standard input.');
-  }
-  if (typeof value !== 'string' || !value.trim()) throw new Error('The previous command must be a nonempty JSON string.');
-  return value;
+    for await (const chunk of process.stdin) {
+      bytes += chunk.length;
+      if (bytes > 65536) throw new Error('The previous command exceeded the input limit.');
+      chunks.push(chunk);
+    }
+  } finally { clearTimeout(timer); }
+  return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
 }
 
 try {
@@ -46,15 +42,16 @@ try {
   }
   if (values.help || !(values.install || values.update || values.stage || maintenance)) {
     console.log('Usage: copilot-status-line --install | --update | --stage | --doctor | --rollback [--copilot-home ABSOLUTE_PATH]');
-    console.log('A fresh setup defaults to 60 seconds. For --replace-command, pass the previous command as JSON on standard input.');
+    console.log('A fresh setup defaults to 60 seconds. Replacement and rollback take the previous command as JSON on standard input.');
   } else if (values.doctor) {
     const { directory, active } = await doctor({ home });
     console.log(`Verified ${directory}. Command is ${active ? 'configured' : 'staged but not configured'} in saved settings.`);
   } else if (values.rollback) {
-    await rollback({ home, profileClosed });
+    if (!profileClosed) throw new Error('Rollback requires --profile-closed.');
+    await rollback({ home, profileClosed, previousToken: await readPreviousToken() });
     console.log('Restored the previous saved command; contributor mode is unchanged.');
   } else {
-    const expectedCommand = replaceCommand ? await expectedCommandFromInput() : undefined;
+    const expectedCommand = replaceCommand ? commandFromToken(await readPreviousToken()) : undefined;
     const directory = await install({ home, update: values.update, stage: values.stage, expectedCommand, profileClosed });
     console.log(`Status line ${values.stage ? 'staged' : 'installed'} at ${directory}`);
   }

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { withFileLock } from 'copilot-extension-utils/files/lock';
 
 export const sharingError = error => process.platform === 'win32' && ['EPERM', 'EBUSY', 'EACCES'].includes(error?.code);
 
@@ -47,4 +46,4 @@ async function withWindowsLock(path, work, { timeoutMs, retryMs }) {
 
 export const withWriteLock = (path, work, { timeoutMs = 1000, retryMs = 25 } = {}) =>
   process.platform === 'win32' ? withWindowsLock(path, work, { timeoutMs, retryMs })
-    : withFileLock(path, work, { timeoutMs, retryMs });
+    : Promise.resolve().then(work);

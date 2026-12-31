@@ -34,23 +34,28 @@ not exist. It preserves any saved interval, including an omitted interval
 in configured settings (event-only). A different command is never replaced
 implicitly. Use `--stage` to copy runtime files without changing settings,
 and `--doctor` to check the installed files and whether the command is saved.
-`--stage --update` can replace staged files, but won't replace the runtime used
-by the saved command. User layout and contributor records are not replaced
-during updates.
+Runtime revisions are stored in separate, content-addressed directories.
+Staging never replaces a revision; a damaged copy is reported, not overwritten.
+User layout and contributor records are not replaced during updates.
 
 To switch an existing footer, first verify that the intended contributors
 can publish in the new format. Close Copilot and any settings editors using
-the target profile before changing its settings or updating its active runtime.
-The installer serializes its own operations; a Copilot process does not share
-that lock. Use `--profile-closed` to confirm that precondition.
+the target profile before changing its settings. On Windows the installer
+serializes its own operations, but Copilot does not share that guard.
+On other platforms run only one settings-changing installer at a time; it
+does not leave a lock file that could survive a crash. Use `--profile-closed`
+to confirm the profile is quiescent.
 
-Pipe the exact previous command as a JSON string on standard input to
-`--install --replace-command --profile-closed` (or use `--update` in that
-command if also updating the runtime). This keeps the previous command out of
-process arguments. The installer stores it in the local recovery receipt.
-`--rollback --profile-closed` restores only that field and refuses if it has
-changed since activation. Restore the matching contributor mode separately.
-Test both sides in a separate profile before switching your normal one.
+Keep your existing settings backup. Pipe the previous command as a JSON string
+on standard input to `--install --replace-command --profile-closed` to switch an
+unrelated command. To switch from an already managed command to a newer
+revision, use `--update --profile-closed`. The recovery receipt stores only a
+fingerprint, not the old command. Pipe the previous command from your backup
+to `--rollback --profile-closed`. It checks the fingerprint and the currently
+configured command and changes only that setting. For byte-exact rollback,
+pass the original JSON string token, including its original escaping.
+Restore the matching contributor mode separately. Test both sides in a
+separate profile before switching your normal one.
 
 Start a new CLI process to load a different saved command, or change the
 interval from an open prompt with `/settings statusLine.refreshInterval 60`.
