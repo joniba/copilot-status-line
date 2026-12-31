@@ -1,36 +1,86 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { copilotHome, fileName, recordsDir, validateRecord } from './protocol.mjs';
+import { copilotHome, validateRecord } from './protocol.mjs';
+import { emptyValue, reserve, transition } from './ownership.mjs';
+import { createRecordStore } from './record-store.mjs';
 
-export function createPublisher({ home, sessionId, provider, section = 'details' }) {
+function publisherData({ home, sessionId, provider, section = 'details' }) {
   const base = { version: 1, sessionId, provider, section };
-  validateRecord({ ...base, text: null, expiresAt: null }, sessionId, provider);
-  const directory = recordsDir(copilotHome(home), sessionId);
-  const target = join(directory, fileName(provider));
-  let pending = Promise.resolve();
-  let last;
+  validateRecord({ ...base, ...emptyValue }, sessionId, provider);
+  return { base, change: createRecordStore(copilotHome(home), base) };
+}
 
-  function write(text, expiresAt) {
-    const record = validateRecord({ ...base, text, expiresAt }, sessionId, provider);
-    const encoded = `${JSON.stringify(record)}\n`;
-    const operation = pending.then(async () => {
-      if (encoded === last) return;
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      const temporary = join(directory, `.${randomUUID()}.tmp`);
-      await writeFile(temporary, encoded, { flag: 'wx', mode: 0o600 });
-      await rename(temporary, target);
-      last = encoded;
-    });
+function queue() {
+  let pending = Promise.resolve();
+  return action => {
+    const operation = pending.then(action);
     pending = operation.catch(() => {});
     return operation;
+  };
+}
+
+function displayValue(base, text, { expiresAt = null, presentation } = {}) {
+  if (text === null && !presentation?.cases) throw new TypeError('Use an explicit empty operation to clear a section.');
+  const value = { text, expiresAt, ...(presentation === undefined ? {} : { presentation }) };
+  validateRecord({ ...base, ...value }, base.sessionId, base.provider);
+  return structuredClone(value);
+}
+
+export function createPublisher(options) {
+  const { base, change } = publisherData(options);
+  const enqueue = queue();
+  let last;
+
+  function write(value) {
+    const record = { ...base, ...value };
+    const encoded = JSON.stringify(record);
+    return enqueue(async () => {
+      if (encoded === last) return;
+      await change(previous => {
+        if (previous?.ownership) throw new Error('This slot belongs to an owner-aware publisher.');
+        return { record };
+      });
+      last = encoded;
+    });
   }
 
   return {
-    publish(text, { expiresAt = null } = {}) {
-      if (text === null) throw new TypeError('Use clear() to clear a section.');
-      return write(text, expiresAt);
-    },
-    clear: () => write(null, null),
+    publish: (text, settings) => write(displayValue(base, text, settings)),
+    clear: () => write(emptyValue),
   };
+}
+
+export async function createOwnedPublisher(options) {
+  const { base, change } = publisherData(options);
+  const { suppressOnFailedWrite = false } = options;
+  if (typeof suppressOnFailedWrite !== 'boolean') throw new TypeError('Invalid publication policy.');
+  const generation = await change(record => reserve(record, base));
+  const enqueue = queue();
+  let retirement;
+
+  const commit = (action, value) => change(record => transition(record, base, generation, action, value));
+  const submit = work => enqueue(() => retirement ? 'closed' : work());
+
+  async function confirmed(value) {
+    try {
+      return await commit('publish', value);
+    } catch (error) {
+      if (suppressOnFailedWrite && !error.fileCommitted && !retirement) {
+        try {
+          await commit('suppress', value);
+        } catch (suppression) {
+          throw new AggregateError([error, suppression], 'Confirmed status could neither be published nor suppressed.');
+        }
+      }
+      throw error;
+    }
+  }
+
+  return Object.freeze({
+    publish: (text, settings) => {
+      const value = displayValue(base, text, settings);
+      return submit(() => confirmed(value));
+    },
+    publishEmpty: () => submit(() => confirmed(emptyValue)),
+    withdraw: () => submit(() => commit('withdraw')),
+    retire: () => retirement ??= enqueue(() => commit('withdraw')),
+  });
 }

@@ -9,5 +9,8 @@
   "exports": { ".": "./src/publish.mjs" },
   "files": ["bin/", "src/", "README.md"],
   "scripts": { "test": "node --test" },
-  "dependencies": { "jsonc-parser": "3.3.1" }
+  "dependencies": {
+    "copilot-extension-utils": "git+https://github.com/joniba/copilot-extension-utils.git#main",
+    "jsonc-parser": "3.3.1"
+  }
 }

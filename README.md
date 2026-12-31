@@ -31,14 +31,24 @@ and does not rely on the npm cache after installation.
 
 The installer adds a 60-second interval only if the `statusLine` group did
 not exist. It preserves any saved interval, including an omitted interval
-in configured settings (event-only). It refuses to replace a different
-command. To switch from an existing footer, save its settings and explicitly
-remove that command before installing; keep any desired cadence or padding.
-Run with `--update` to update managed runtime files. User configuration
-and contributor records are not replaced by an update. After editing host
-settings, start a new CLI process or set the interval in an open prompt with
-`/settings statusLine.refreshInterval 60`; reloading extensions is not the
-same as reloading host settings.
+in configured settings (event-only). A different command is never replaced
+implicitly. Use `--stage` to copy runtime files without changing settings,
+and `--doctor` to check the installed files and whether the command is saved.
+`--stage --update` permits updating managed runtime files without rewiring.
+User layout and contributor records are not replaced during updates.
+
+To switch an existing footer, first verify that the intended contributors
+can publish in the new format and save the exact current command. Pass that
+command as one argument to `--install --replace-command`, or to `--update
+--replace-command` if updating files. This replaces only the command value,
+and saves it for `--rollback`. If someone changes that command afterward,
+rollback refuses to overwrite their change. Rollback restores the command
+only; restore the matching contributor mode separately. Test both sides in a
+separate profile before switching your normal one.
+
+Start a new CLI process to load a different saved command, or change the
+interval from an open prompt with `/settings statusLine.refreshInterval 60`.
+Reloading extensions is not the same as reloading host settings.
 
 ## Processes and refreshes
 
@@ -103,7 +113,8 @@ Non-Node extensions can implement the same protocol without importing this
 package. Under `<CopilotHome>\statusline\copilot-status-line\data\v1`, write
 `session-<sessionId>\provider-<provider>.json` as UTF-8. Replace the file
 atomically by renaming a new same-directory file. Copilot home and session ID
-must match the renderer's profile and session.
+must match the renderer's profile and session. Use a distinct provider ID
+for an independent writer; plain writers must not target an owner-aware slot.
 
 ```json
 {
@@ -121,21 +132,75 @@ must match the renderer's profile and session.
   characters; provider and section IDs are at most 64. IDs start with an
   alphanumeric character; provider and section IDs also end with one.
 - `expiresAt` is a Unix timestamp in milliseconds, or `null` for a stable
-  value. Use `text: null` to explicitly clear a record. Text is plain,
+  value. A record with `text: null` and no conditional cases draws nothing. Text is plain,
   single-line, and at most 160 UTF-16 code units. Terminal control characters
   and line separators are not allowed.
-- Each `(session ID, provider ID)` needs one active writer. When resuming the
-  same session, the provider is responsible for preventing an older runtime
-  from writing or clearing a newer runtime's record. Keep the last confirmed
-  stable value on disk while its source is temporarily unavailable; replace it
-  on confirmation, or clear it on definitive removal. The renderer does not
-  guess a value or borrow one from another session.
+- Each `(session ID, provider ID)` needs one active plain writer. For
+  overlapping runtimes, use the owner-aware API below.
 - The renderer considers at most 32 records of at most 16 KiB, from a bounded
   directory scan. It ignores expired, malformed, or mismatched records and
-  can finish the footer with data already read when the two-second read
-  deadline is reached. Healthy reads do not wait for that deadline. If a
-  record cannot be read, that provider's label may be missing
-  for that render; the host token badge does not depend on it.
+  can finish the footer with data already read when the two-second input and
+  read budget is exhausted. If the renderer can't read its own preferences,
+  it omits provider labels rather than risking enabling a hidden one. The
+  host token badge does not depend on provider or preference reads.
+
+### Overlapping publisher lifetimes
+
+```js
+import { createOwnedPublisher } from 'copilot-status-line';
+
+const presence = await createOwnedPublisher({
+  sessionId: owningSessionId, provider: 'example.presence', section: 'identity',
+});
+
+// Only after confirming the state:
+await presence.publish('Ready'); // Or publishEmpty() for confirmed absence.
+```
+
+Reservation does not change the displayed value. A newer reservation takes
+over only when it publishes a confirmed value or `publishEmpty()`. An unknown
+result (for example a connection or state-recovery failure) does not publish.
+`withdraw()` applies only to the current owner and permits a later update;
+`retire()` stops the handle and clears only if it still owns the slot. Old
+publishers cannot undo a new owner's value or renew a value that owner
+confirmed was empty. These operations coordinate cooperating local writers;
+they are not an access-control boundary. No operation creates a recurring
+timer. A provider with an activity lease must renew or expire it under its
+own existing policy.
+
+You can opt in to `suppressOnFailedWrite` for an authoritative value that
+should hide a known-obsolete label if the replacement cannot be saved.
+Suppression is guarded and best effort; failures still reject the publication.
+If neither update can persist, the last readable label can remain.
+
+### Conditional display
+
+Either publisher can pass `presentation` with up to 32 ordered cases. The
+renderer uses the first match. `minTokens` and `atOrAfter` are inclusive;
+`maxTokensExclusive` and `before` are exclusive. Time values are Unix
+milliseconds. Set `requireTokens` to skip all cases if the host did not
+supply a valid token count. The record's `text` is the fallback, including
+for readers that don't support cases; use `null` if there is no truthful
+fallback. The optional style (`neutral`, `attention`, or `warning`) is
+rendered by the renderer, never supplied as terminal escape sequences.
+
+```js
+await status.publish(null, {
+  presentation: {
+    requireTokens: true,
+    style: 'attention',
+    cases: [
+      { minTokens: 10_000, atOrAfter: eligibleAt, text: 'Ready' },
+      { minTokens: 10_000, text: 'Waiting for eligibility' },
+      { text: 'Target: 10K' },
+    ],
+  },
+});
+```
+
+Provider business rules stay outside the renderer. The cases express only
+display conditions; they do not start work, change the host's token limit,
+or schedule another refresh.
 
 ## Verify
 

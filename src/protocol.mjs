@@ -1,6 +1,7 @@
-import { lstat, open } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, parse, resolve } from 'node:path';
+import { displayTextIsValid, validPresentation } from './presentation.mjs';
 
 export const MAX_RECORD_BYTES = 16_384;
 export const HOST_SECTION = 'context';
@@ -20,14 +21,26 @@ export function copilotHome(path = process.env.COPILOT_HOME || join(homedir(), '
 export const installDir = home => join(home, 'statusline', 'copilot-status-line');
 export const recordsDir = (home, sessionId) => join(installDir(home), 'data', 'v1', `session-${sessionId}`);
 export const fileName = provider => `provider-${provider}.json`;
-const displayTextIsValid = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 160
-  && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(value);
+export const pathMatches = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+export async function requireCanonical(path) {
+  if (!pathMatches(path, await realpath(path))) throw new Error('Expected a canonical path, not a link.');
+}
+
+function validOwnership({ ownership, text, expiresAt, presentation }) {
+  return object(ownership) && Number.isSafeInteger(ownership.issued) && ownership.issued >= 1
+    && Number.isSafeInteger(ownership.visible) && ownership.visible >= 0 && ownership.visible <= ownership.issued
+    && (ownership.visible !== 0 || (text === null && expiresAt === null && presentation === undefined));
+}
 
 export function validateRecord(record, sessionId, provider) {
   if (!object(record) || record.version !== 1 || record.sessionId !== sessionId || !sessionIdIsValid(sessionId)
     || record.provider !== provider || !idIsValid(provider) || !idIsValid(record.section) || record.section === HOST_SECTION
     || !(record.expiresAt === null || (Number.isSafeInteger(record.expiresAt) && record.expiresAt >= 0))
-    || !(record.text === null || displayTextIsValid(record.text))) throw new Error('Invalid contributor record.');
+    || !(record.text === null || displayTextIsValid(record.text))
+    || (Object.hasOwn(record, 'presentation') && (!validPresentation(record.presentation)
+      || (record.text === null && !record.presentation.cases)))
+    || (Object.hasOwn(record, 'ownership') && !validOwnership(record))) throw new Error('Invalid contributor record.');
   return record;
 }
 

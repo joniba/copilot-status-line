@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -9,13 +10,13 @@ import { parse } from 'jsonc-parser';
 import { createPublisher } from '../src/publish.mjs';
 import { defaults, fileName, installDir, recordsDir } from '../src/protocol.mjs';
 import { render } from '../src/render.mjs';
-import { install, patchSettings, statusCommand } from '../src/install.mjs';
+import { doctor, install, patchSettings, rollback, statusCommand } from '../src/install.mjs';
 
 const sessionId = 'example-session-42';
 const status = { session_id: sessionId, context_window: { current_context_tokens: 8100, displayed_context_limit: 10000 } };
-const badge = 'tokens: 8K (81% - compaction imminent)';
+const badge = 'tokens: 8K (\u001b[31m81% \u2014 compaction imminent\u001b[39m)';
 const makeHome = async t => {
-  const home = await mkdtemp(join(tmpdir(), 'copilot-status-line-test-'));
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'copilot-status-line-test-'));
   t.after(() => rm(home, { recursive: true }));
   return home;
 };
@@ -83,6 +84,7 @@ test('a provider deadline keeps the token warning and records already available'
 test('the renderer flushes its warning and exits despite a pending filesystem read', async t => {
   const home = await makeHome(t);
   const expected = recordsDir(home, sessionId);
+  await mkdir(expected, { recursive: true });
   const preload = `data:text/javascript;base64,${Buffer.from(`
     import fs from 'node:fs/promises';
     import { syncBuiltinESMExports } from 'node:module';
@@ -104,6 +106,28 @@ test('the renderer flushes its warning and exits despite a pending filesystem re
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, `${badge}\n`);
   assert.match(result.stderr, /read-deadline/);
+});
+
+test('warning thresholds use the rounded displayed limit and do not substitute another token count', async t => {
+  const home = await makeHome(t);
+  const draw = async (count, limit) => (await render({ context_window: {
+    current_context_tokens: count, displayed_context_limit: limit, context_window_size: 5000,
+  } }, { home })).line;
+  assert.equal(await draw(595, 1000), 'tokens: 595 (\u001b[33m60% \u2014 nearing compaction\u001b[39m)');
+  assert.equal(await draw(695, 1000), 'tokens: 695 (\u001b[31m70% \u2014 compaction imminent\u001b[39m)');
+  assert.equal(await draw(695, undefined), '');
+});
+
+test('renderer exits when the host leaves its input open', async t => {
+  const home = await makeHome(t);
+  const source = fileURLToPath(new URL('../bin/render.mjs', import.meta.url));
+  const child = spawn(process.execPath, [source, '--copilot-home', home], { timeout: 15_000 });
+  let error = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { error += chunk; });
+  child.stdout.resume();
+  const [code] = await once(child, 'close');
+  assert.equal(code, 1);
+  assert.match(error, /input-deadline/);
 });
 
 test('fresh install persists a standalone runtime and a 60-second default', async t => {
@@ -158,4 +182,50 @@ test('installer refuses to follow a linked runtime directory', async t => {
   await symlink(other, target, process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(install({ home }), /real directory/);
   assert.deepEqual(await readdir(other), []);
+});
+
+test('staging does not activate; explicit cutover and rollback preserve the original command and preferences', async t => {
+  const home = await makeHome(t);
+  const settings = join(home, 'settings.json');
+  const original = '\ufeff{\r\n  // User setting\r\n  "statusLine":{"command":"node\\u0020old","refreshInterval":60,"padding":2},\r\n  "theme":"old"\r\n}\r\n';
+  await writeFile(settings, original);
+  await install({ home, stage: true });
+  assert.equal((await doctor({ home })).active, false);
+  assert.equal(await readFile(settings, 'utf8'), original);
+  await assert.rejects(install({ home, expectedCommand: 'wrong' }), /expected command/);
+  await install({ home, expectedCommand: 'node old' });
+  assert.equal((await doctor({ home })).active, true);
+  const migrated = await readFile(settings, 'utf8');
+  const userEdit = migrated.replace('"theme":"old"', '"theme":"new"');
+  await writeFile(settings, userEdit);
+  await rollback({ home });
+  assert.equal(await readFile(settings, 'utf8'), original.replace('"theme":"old"', '"theme":"new"'));
+  assert.equal((await doctor({ home })).active, false);
+  await assert.rejects(rollback({ home }), /expected command/);
+});
+
+test('linked contribution directories do not write or display records', async t => {
+  const home = await makeHome(t);
+  const other = await makeHome(t);
+  const directory = recordsDir(home, sessionId);
+  await mkdir(dirname(directory), { recursive: true });
+  await writeFile(join(other, fileName('example.build')), JSON.stringify({
+    version: 1, sessionId, provider: 'example.build', section: 'activity', text: 'Wrong directory', expiresAt: null,
+  }));
+  await symlink(other, directory, process.platform === 'win32' ? 'junction' : 'dir');
+  const publisher = createPublisher({ home, sessionId, provider: 'example.build' });
+  await assert.rejects(publisher.publish('Blocked'), /canonical path/);
+  assert.equal((await render(status, { home, timeout: 5000 })).line, badge);
+});
+
+test('unavailable user configuration never reveals a provider while retaining host warnings', async t => {
+  const home = await makeHome(t);
+  const notices = [];
+  const result = await render(status, {
+    home, timeout: 100, report: code => notices.push(code),
+    readConfig: () => new Promise(() => {}),
+    async readProviders(_home, _id, accept) { accept({ provider: 'example.hidden', section: 'details', text: 'Hidden', expiresAt: null }); },
+  });
+  assert.deepEqual(result, { line: badge, timedOut: true });
+  assert.deepEqual(notices, ['read-deadline']);
 });
